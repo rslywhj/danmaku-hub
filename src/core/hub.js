@@ -35,6 +35,7 @@ class Hub {
     this.log = log || ((level, msg) => console.log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] [${level}] ${msg}`));
     this.connectorContext = {
       log: this.log,
+      dataDir: this.dataDir,
       getCookie: (platform) => (this.accounts ? this.accounts.getCookie(platform) : ''),
     };
     this.startedAt = Date.now();

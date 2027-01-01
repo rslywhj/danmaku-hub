@@ -71,6 +71,7 @@
     chipsSig: '',
     accounts: {},
     qr: { key: '', timer: null, polling: false },
+    browserLogin: { platform: '', timer: null, polling: false, starting: false },
     modal: { platform: 'bilibili', mode: 'demo', submitting: false },
     settings: {
       overlay: { ...FALLBACK_OVERLAY, types: [...FALLBACK_OVERLAY.types], platforms: [], extras: { ...FALLBACK_OVERLAY.extras } },
@@ -853,6 +854,7 @@
   function closeModal() {
     if (state.modal.submitting) return;
     stopQr();
+    stopBrowserLogin(true);
     els.addModal.classList.add('hidden');
   }
 
@@ -883,6 +885,7 @@
     if (!pf) return;
     const { platform, mode } = state.modal;
     stopQr();
+    stopBrowserLogin(true);
     els.inputRoomId.placeholder = pf.roomHint || '请输入房间号';
     const showCookie = !!(mode === 'real' && pf.cookieTip);
     els.cookieField.classList.toggle('hidden', !showCookie);
@@ -916,14 +919,30 @@ Content-Type: application/json
     }
   }
 
-  /* ---------------- 平台登录态（扫码登录 / 自动续期） ---------------- */
+  /* ---------------- 平台登录态（扫码登录 / 浏览器登录 / 自动续期） ---------------- */
+
+  const BROWSER_LOGIN_PLATFORMS = ['bilibili', 'douyin', 'kuaishou', 'xiaohongshu', 'weixin'];
+  const ACCOUNT_HINTS = {
+    bilibili: '扫码登录支持到期前自动续期；也可点「浏览器登录」打开 B 站登录页扫码，自动提取 Cookie 并保存到本机。',
+    douyin: '无需登录也能连接：连接时自动获取 ttwid 并在每次重连时更换；登录后可提升握手通过率，保存后各房间自动复用。',
+    kuaishou: '不登录也能连接（匿名实时评论流：弹幕 + 在线人数）；登录后走 WebSocket 通道，额外获得点赞、礼物与分享事件。',
+    xiaohongshu: '游客模式即可收听；若提示「当前网络存在风险」或想提升稳定性，请登录小红书账号后连接。',
+    weixin: '真实连接需先在浏览器登录「视频号助手」并正在开播：点「浏览器登录」用微信扫码，连接时复用该登录态在后台旁听直播消息（实验性）。',
+  };
 
   function accountStatusText(acc) {
     if (!acc || !acc.loggedIn) return '';
     if (acc.status === 'expired') return '登录态已过期，请重新登录';
     if (acc.status === 'saved') return 'Cookie 已保存';
     if (acc.refreshable) return '已登录 · 已启用自动续期';
+    if (acc.source === 'browser') return '已登录 · 浏览器登录';
+    if (acc.source === 'qr') return '已登录 · 扫码登录';
     return '已登录 · 手动粘贴（到期后需重新登录）';
+  }
+
+  function browserLoginWaiting(platform) {
+    const bl = state.browserLogin;
+    return bl.platform === platform && (Boolean(bl.timer) || bl.starting);
   }
 
   function renderAccountBox() {
@@ -934,54 +953,181 @@ Content-Type: application/json
       box.classList.add('hidden');
       return;
     }
+    if (els.qrPanel && !els.qrPanel.classList.contains('hidden')) {
+      // 扫码登录面板展示中：账号区让位，关闭扫码面板后再恢复
+      box.innerHTML = '';
+      box.classList.add('hidden');
+      return;
+    }
     const platform = state.modal.platform;
+    const pf = state.platforms.get(platform) || { abbr: '?', name: platform, short: platform };
     const acc = (state.accounts && state.accounts[platform]) || null;
-    let html = '';
-    if (platform === 'bilibili') {
-      if (acc && acc.loggedIn && acc.status !== 'expired') {
-        const avatar = acc.avatar
-          ? `<img class="acc-avatar" src="${esc(acc.avatar)}" alt="" referrerpolicy="no-referrer">`
-          : '<span class="acc-avatar fallback">哔</span>';
-        html = `<div class="acc-main">
-            ${avatar}
-            <div class="acc-text">
-              <b>${esc(acc.uname || '已登录账号')}</b>
-              <span class="acc-sub">${esc(accountStatusText(acc))}</span>
-            </div>
-            <div class="acc-actions">
-              <button type="button" class="btn small ghost" data-acc="refresh" ${acc.refreshable ? '' : 'disabled title="仅扫码登录支持自动续期"'}>立即续期</button>
-              <button type="button" class="btn small ghost" data-acc="logout">退出登录</button>
-            </div>
-          </div>`;
-      } else {
-        const title = acc && acc.loggedIn && acc.status === 'expired'
-          ? 'B 站登录态已过期，请重新扫码'
-          : '使用哔哩哔哩 App 扫码登录';
-        html = `<div class="acc-main">
-            <div class="acc-text">
-              <b>${esc(title)}</b>
-              <span class="acc-sub">自动保存登录态并定时续期，无需手动复制 Cookie</span>
-            </div>
-            <div class="acc-actions">
-              <button type="button" class="btn small primary" data-acc="login">扫码登录</button>
-            </div>
-          </div>`;
-      }
-    } else if (acc && acc.loggedIn) {
-      html = `<div class="acc-main">
+    const canBrowser = BROWSER_LOGIN_PLATFORMS.includes(platform);
+    const canQr = platform === 'bilibili';
+    const canCheck = platform === 'bilibili' || platform === 'kuaishou' || platform === 'xiaohongshu';
+
+    if (browserLoginWaiting(platform)) {
+      box.innerHTML = `<div class="acc-main">
           <div class="acc-text">
-            <b>${esc(acc.uname || '已保存平台 Cookie')}</b>
-            <span class="acc-sub">${esc(accountStatusText(acc))}</span>
+            <b>${esc(pf.name)}登录：已打开浏览器窗口</b>
+            <span class="acc-sub">请在浏览器中扫码或登录，成功后自动提取并保存登录态（窗口会自动关闭）</span>
           </div>
           <div class="acc-actions">
-            <button type="button" class="btn small ghost" data-acc="logout">清除</button>
+            <button type="button" class="btn small ghost" data-acc="cancelLogin">取消登录</button>
           </div>
         </div>`;
-    } else if (platform === 'douyin') {
-      html = '<div class="acc-note">抖音无需登录：连接时自动获取 ttwid，并在每次重连时自动更换；如需登录态可在下方粘贴 Cookie，保存后各房间自动复用。</div>';
+      box.classList.remove('hidden');
+      return;
+    }
+
+    let html = '';
+    if (acc && acc.loggedIn && acc.status !== 'expired') {
+      const avatar = acc.avatar
+        ? `<img class="acc-avatar" src="${esc(acc.avatar)}" alt="" referrerpolicy="no-referrer">`
+        : `<span class="acc-avatar fallback">${esc(pf.abbr || '?')}</span>`;
+      const actions = [];
+      if (canCheck) {
+        const label = platform === 'bilibili' ? '立即续期' : '检查登录态';
+        const dis = platform === 'bilibili' && !acc.refreshable ? 'disabled title="仅扫码登录支持自动续期"' : '';
+        actions.push(`<button type="button" class="btn small ghost" data-acc="refresh" ${dis}>${label}</button>`);
+      }
+      if (canBrowser) actions.push('<button type="button" class="btn small ghost" data-acc="browserLogin">重新登录</button>');
+      actions.push('<button type="button" class="btn small ghost" data-acc="logout">退出登录</button>');
+      html = `<div class="acc-main">
+          ${avatar}
+          <div class="acc-text">
+            <b>${esc(acc.uname || `${pf.name} 已登录`)}</b>
+            <span class="acc-sub">${esc(accountStatusText(acc))}</span>
+          </div>
+          <div class="acc-actions">${actions.join('')}</div>
+        </div>`;
+    } else {
+      const expired = acc && acc.loggedIn && acc.status === 'expired';
+      let title;
+      if (expired) title = `${pf.short || pf.name}登录态已过期，请重新登录`;
+      else if (canQr) title = '使用哔哩哔哩 App 扫码登录';
+      else title = `${pf.name}登录`;
+      const sub = ACCOUNT_HINTS[platform] || '';
+      const actions = [];
+      if (canQr) actions.push('<button type="button" class="btn small primary" data-acc="login">扫码登录</button>');
+      if (canBrowser) {
+        actions.push(`<button type="button" class="btn small ${canQr ? 'ghost' : 'primary'}" data-acc="browserLogin">浏览器登录</button>`);
+      }
+      html = `<div class="acc-main">
+          <div class="acc-text">
+            <b>${esc(title)}</b>
+            ${sub ? `<span class="acc-sub">${esc(sub)}</span>` : ''}
+          </div>
+          ${actions.length ? `<div class="acc-actions">${actions.join('')}</div>` : ''}
+        </div>`;
     }
     box.innerHTML = html;
     box.classList.toggle('hidden', !html);
+  }
+
+  function stopBrowserLogin(cancel) {
+    const bl = state.browserLogin;
+    const platform = bl.platform;
+    if (bl.timer) clearInterval(bl.timer);
+    bl.timer = null;
+    bl.polling = false;
+    bl.starting = false;
+    bl.platform = '';
+    if (cancel && platform) {
+      fetch(`/api/accounts/${encodeURIComponent(platform)}/browser-login`, { method: 'DELETE' }).catch(() => {});
+    }
+  }
+
+  async function refreshAccountFromServer(platform) {
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}/browser-login`);
+      const data = await res.json().catch(() => ({}));
+      if (data.account && data.account.loggedIn) state.accounts[platform] = data.account;
+    } catch (_) { /* noop */ }
+    if (state.modal.platform === platform) renderAccountBox();
+  }
+
+  async function startBrowserLogin() {
+    const platform = state.modal.platform;
+    const pf = state.platforms.get(platform);
+    const bl = state.browserLogin;
+    if (bl.timer || bl.starting) return;
+    stopQr();
+    bl.starting = true;
+    bl.platform = platform;
+    renderAccountBox();
+    let data = {};
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}/browser-login`, { method: 'POST' });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    } catch (err) {
+      if (bl.platform === platform) {
+        bl.starting = false;
+        bl.platform = '';
+        if (state.modal.platform === platform) renderAccountBox();
+      }
+      toast(`浏览器登录启动失败：${err.message}`, 'err');
+      return;
+    }
+    if (bl.platform !== platform) {
+      // 等待响应期间弹窗已关闭或切换了平台：清理刚启动的会话
+      fetch(`/api/accounts/${encodeURIComponent(platform)}/browser-login`, { method: 'DELETE' }).catch(() => {});
+      return;
+    }
+    bl.starting = false;
+    const st = data.state || {};
+    if (st.status === 'error') {
+      bl.platform = '';
+      if (state.modal.platform === platform) renderAccountBox();
+      toast(`浏览器登录失败：${st.message || '请重试'}`, 'err');
+      return;
+    }
+    if (st.status === 'success') {
+      bl.platform = '';
+      await refreshAccountFromServer(platform);
+      toast(`${pf ? pf.name : platform}登录成功，登录态已保存`, 'ok');
+      return;
+    }
+    bl.timer = setInterval(() => pollBrowserLogin(), 1500);
+    if (state.modal.platform === platform) renderAccountBox();
+    toast(`已打开${pf ? pf.name : ''}登录页，请在浏览器窗口中扫码或登录`, 'ok');
+  }
+
+  async function pollBrowserLogin() {
+    const bl = state.browserLogin;
+    const platform = bl.platform;
+    if (!platform || bl.polling) return;
+    bl.polling = true;
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}/browser-login`);
+      const data = await res.json().catch(() => ({}));
+      if (bl.platform !== platform) return;
+      const st = data.state || {};
+      if (st.status === 'waiting') return;
+      if (st.status === 'success') {
+        if (data.account && data.account.loggedIn) state.accounts[platform] = data.account;
+        stopBrowserLogin(false);
+        if (state.modal.platform === platform) renderAccountBox();
+        const pf = state.platforms.get(platform);
+        toast(`${pf ? pf.name : platform}登录成功${data.account && data.account.uname ? `：${data.account.uname}` : ''}，登录态已保存`, 'ok');
+        return;
+      }
+      if (st.status === 'error') {
+        stopBrowserLogin(false);
+        if (state.modal.platform === platform) renderAccountBox();
+        toast(`登录未完成：${st.message || '请重试'}`, 'err');
+        return;
+      }
+      if (st.status === 'cancelled' || st.status === 'idle') {
+        stopBrowserLogin(false);
+        if (state.modal.platform === platform) renderAccountBox();
+      }
+    } catch (_) {
+      /* 网络抖动：下一次轮询继续 */
+    } finally {
+      bl.polling = false;
+    }
   }
 
   function stopQr() {
@@ -1017,6 +1163,7 @@ Content-Type: application/json
 
   async function startQrLogin() {
     stopQr();
+    stopBrowserLogin(true);
     els.qrPanel.classList.remove('hidden');
     els.accountBox.classList.add('hidden');
     els.qrBox.innerHTML = '';
@@ -1070,8 +1217,17 @@ Content-Type: application/json
 
   async function handleAccountAction(action) {
     const platform = state.modal.platform;
+    const pf = state.platforms.get(platform) || { name: platform, short: platform };
     if (action === 'login') { startQrLogin(); return; }
+    if (action === 'browserLogin') { startBrowserLogin(); return; }
+    if (action === 'cancelLogin') {
+      stopBrowserLogin(true);
+      renderAccountBox();
+      return;
+    }
     if (action === 'logout') {
+      stopBrowserLogin(true);
+      stopQr();
       try {
         const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}`, { method: 'DELETE' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1085,7 +1241,7 @@ Content-Type: application/json
     }
     if (action === 'refresh') {
       try {
-        toast('正在检查并续期登录态…');
+        toast(platform === 'bilibili' ? '正在检查并续期登录态…' : '正在检查登录态…');
         const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}/refresh`, { method: 'POST' });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
@@ -1093,11 +1249,12 @@ Content-Type: application/json
         renderAccountBox();
         const r = data.result || {};
         if (r.refreshed && r.valid !== false) toast('登录态已续期', 'ok');
-        else if (r.needsLogin) toast('登录态已失效，请重新扫码登录', 'err');
+        else if (r.needsLogin) toast(`${pf.short || pf.name}登录态已失效，请重新登录`, 'err');
         else if (r.error) toast(`检查失败：${r.error}`, 'err');
-        else toast('登录态有效，当前无需续期', 'ok');
+        else if (platform === 'bilibili') toast('登录态有效，当前无需续期', 'ok');
+        else toast('登录态有效', 'ok');
       } catch (err) {
-        toast(`续期失败：${err.message}`, 'err');
+        toast(`${platform === 'bilibili' ? '续期' : '检查'}失败：${err.message}`, 'err');
       }
     }
   }

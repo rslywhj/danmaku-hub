@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 const { fetchNav, refreshIfNeeded } = require('./bilibili-auth');
+const { fetchKuaishouMe } = require('./browser-login');
+const xhsAuth = require('./xiaohongshu-auth');
 
 /**
  * 平台登录态仓库：持久化保存扫码登录得到的 Cookie / refresh_token，
@@ -15,7 +17,7 @@ const { fetchNav, refreshIfNeeded } = require('./bilibili-auth');
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // 每 6 小时检查一次
 const INITIAL_DELAY_MS = 15 * 1000;
 const MIN_CHECK_GAP_MS = 60 * 1000;
-const SUPPORTED = ['bilibili', 'douyin', 'huya', 'douyu'];
+const SUPPORTED = ['bilibili', 'douyin', 'kuaishou', 'xiaohongshu', 'weixin', 'huya', 'douyu'];
 
 function httpError(status, message) {
   const e = new Error(message);
@@ -31,12 +33,16 @@ class AccountStore extends EventEmitter {
     checkIntervalMs = CHECK_INTERVAL_MS,
     initialDelayMs = INITIAL_DELAY_MS,
     autoStart = true,
+    xhsAuthImpl,
+    fetchKuaishouMeImpl,
   } = {}) {
     super();
     this.dataDir = dataDir || path.join(__dirname, '..', '..', 'data');
     this.file = path.join(this.dataDir, 'accounts.json');
     this.log = log || (() => {});
     this.fetchImpl = fetchImpl || fetch;
+    this.xhsAuth = xhsAuthImpl || xhsAuth;
+    this.fetchKuaishouMe = fetchKuaishouMeImpl || fetchKuaishouMe;
     this.checkIntervalMs = checkIntervalMs;
     this.initialDelayMs = initialDelayMs;
     this.autoStart = autoStart;
@@ -60,7 +66,7 @@ class AccountStore extends EventEmitter {
           platform,
           cookie: rec.cookie,
           refreshToken: typeof rec.refreshToken === 'string' ? rec.refreshToken : '',
-          source: rec.source === 'qr' ? 'qr' : 'manual',
+          source: ['qr', 'browser', 'manual'].includes(rec.source) ? rec.source : 'manual',
           status: typeof rec.status === 'string' ? rec.status : 'unknown',
           uid: String(rec.uid || ''),
           uname: String(rec.uname || ''),
@@ -144,6 +150,12 @@ class AccountStore extends EventEmitter {
     if (platform === 'bilibili') {
       profile = await fetchNav(value, this.fetchImpl);
       if (!profile) throw httpError(400, 'B 站 Cookie 无效或已过期，请重新扫码登录');
+    } else if (platform === 'xiaohongshu') {
+      profile = await this.xhsAuth.fetchMe(value);
+      if (!profile) throw httpError(400, '小红书 Cookie 无效或已过期（至少需要 a1 与已登录的 web_session）');
+    } else if (platform === 'kuaishou') {
+      profile = await this.fetchKuaishouMe(value);
+      if (!profile) throw httpError(400, '快手 Cookie 无效或已过期（需包含网页登录态 Cookie）');
     }
     const prev = this.accounts[platform];
     const now = Date.now();
@@ -152,7 +164,7 @@ class AccountStore extends EventEmitter {
       cookie: value,
       refreshToken: platform === 'bilibili' && prev && prev.cookie === value ? prev.refreshToken : '',
       source: 'manual',
-      status: platform === 'bilibili' ? 'valid' : 'saved',
+      status: platform === 'bilibili' || profile ? 'valid' : 'saved',
       uid: profile ? profile.uid : '',
       uname: profile ? profile.uname : '',
       avatar: profile ? profile.avatar : '',
@@ -188,6 +200,30 @@ class AccountStore extends EventEmitter {
     return this.getSafe(platform);
   }
 
+  /** 浏览器登录（原平台登录页扫码后自动提取 Cookie）成功后保存 */
+  setFromBrowser(platform, result) {
+    if (!SUPPORTED.includes(platform)) throw httpError(400, '该平台不支持保存登录态');
+    if (!result || !result.cookie) throw httpError(400, '登录结果缺少 Cookie');
+    const prev = this.accounts[platform];
+    const profile = result.profile || {};
+    const now = Date.now();
+    this.accounts[platform] = {
+      platform,
+      cookie: String(result.cookie).slice(0, 4000),
+      refreshToken: platform === 'bilibili' && prev ? prev.refreshToken : '',
+      source: 'browser',
+      status: 'valid',
+      uid: String(profile.uid || (prev ? prev.uid : '') || ''),
+      uname: String(profile.uname || (prev ? prev.uname : '') || ''),
+      avatar: String(profile.avatar || (prev ? prev.avatar : '') || ''),
+      updatedAt: now,
+      checkedAt: now,
+    };
+    this._save();
+    this._emit(platform, prev ? 'refreshed' : 'added');
+    return this.getSafe(platform);
+  }
+
   remove(platform) {
     if (!this.accounts[platform]) return { ok: true };
     delete this.accounts[platform];
@@ -205,8 +241,41 @@ class AccountStore extends EventEmitter {
   async checkPlatform(platform, { force = false } = {}) {
     const rec = this.accounts[platform];
     if (!rec) return { skipped: true, reason: 'no-account' };
-    if (platform !== 'bilibili') return { skipped: true, reason: 'not-required' };
     const now = Date.now();
+    if (platform !== 'bilibili') {
+      if (platform !== 'kuaishou' && platform !== 'xiaohongshu') return { skipped: true, reason: 'not-required' };
+      if (!force && rec.checkedAt && now - rec.checkedAt < MIN_CHECK_GAP_MS) {
+        return { skipped: true, reason: 'recently-checked' };
+      }
+      try {
+        const profile = platform === 'kuaishou'
+          ? await this.fetchKuaishouMe(rec.cookie)
+          : await this.xhsAuth.fetchMe(rec.cookie);
+        if (profile) {
+          Object.assign(rec, {
+            uid: profile.uid || rec.uid,
+            uname: profile.uname || rec.uname,
+            avatar: profile.avatar || rec.avatar,
+            status: 'valid',
+            checkedAt: now,
+            updatedAt: now,
+          });
+          this._save();
+          this._emit(platform, 'checked');
+          return { valid: true };
+        }
+        rec.status = 'expired';
+        rec.checkedAt = now;
+        this._save();
+        this._emit(platform, 'expired');
+        return { needsLogin: true };
+      } catch (err) {
+        rec.checkedAt = now;
+        this._save();
+        this.log('warn', `${platform} 登录态检查失败（稍后重试）：${err.message}`);
+        return { error: err.message };
+      }
+    }
     if (!force && rec.checkedAt && now - rec.checkedAt < MIN_CHECK_GAP_MS) {
       return { skipped: true, reason: 'recently-checked' };
     }

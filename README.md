@@ -34,17 +34,21 @@
 - **平台别名**：每个平台可自定义展示名（如 `bilibili` → 小破站、`douyin` → 抖音直播），看板房间卡、弹幕流、浮层角标统一生效；浮层也可用 URL 参数临时覆盖，便于同一台 OBS 放多套风格。
 - **接入方式灵活**：
   - `demo` 模拟弹幕：本地生成拟真事件（分平台话术、昵称、礼物目录、大额打赏用户），开箱即用；
-  - `real` 真实连接：内置 B 站、抖音、虎牙、斗鱼四个平台的真实弹幕协议实现（从零自实现协议编解码，零第三方依赖）：
+  - `real` 真实连接：内置 7 个平台的真实弹幕协议实现（协议编解码全部自实现，零第三方依赖）：
     - B 站：弹幕二进制协议（token 认证、brotli/zlib 解包、心跳、命令映射、断线重连）；
     - 抖音：页面取房号与 ttwid、本地 X-Bogus 签名、gzip + protobuf PushFrame、心跳与 ack；
     - 虎牙：Tars 协议订阅 `live:/chat:` 分组、命令 7/22 推送解析、人气与礼物（金豆换算）；
     - 斗鱼：STT 文本协议（689 包、loginreq/joingroup、45s 心跳、粘包拆分与 STT 转义）；
-  - `bridge` 外部推流：快手、视频号、小红书等由外部采集器/插件/开放平台把事件 POST 到 `/api/ingest`，支持批量、令牌校验、2.5 秒窗口去重。
-- **平台登录态自动管理**：
+    - 小红书：edith `x-s / x-s-common` 签名（`a1` / `webId` / 自定义 base64 与指纹）、游客会话激活（`login/activate` → `web_session` → `celestial/lt` 令牌）或登录 Cookie、RWP WebSocket 帧协议（认证 / 订阅 / 入房 / 心跳 / 推送解包），支持弹幕、进场、点赞、礼物、关注、分享；
+    - 快手：直播页内嵌 `__INITIAL_STATE__` 取 `liveStreamId` 与主播信息；已登录时走 protobuf WebSocket 通道（进房 / 心跳 / 解压 `SCWebFeedPush`：弹幕、点赞、礼物、分享、公告、在线人数）；匿名或取不到 token 时自动降级到移动端实时评论流轮询（弹幕 + 在线人数）；
+    - 微信视频号（实验性）：复用「视频号助手」登录态，用本机无头浏览器旁听直播管理页的 `live/msg` 消息通道，解析弹幕、进场、礼物（微信豆换算）、点赞与在线人数。
+  - `bridge` 外部推流：任意平台都可由外部采集器/插件/开放平台把事件 POST 到 `/api/ingest`，支持批量、令牌校验、2.5 秒窗口去重。
+- **多平台登录态自动管理**：
   - B 站支持**内置扫码登录**（弹出二维码，用哔哩哔哩 App 扫码确认即可），自动提取并保存 Cookie 与 `refresh_token`，后续按官方 Cookie 刷新流程**定时检查并自动续期**，续期后自动让在连房间用新凭据重连；
-  - 手动粘贴的 Cookie 也会统一保存并在各房间复用，不再需要每个房间重复粘贴；
-  - 登录态仅保存在本机 `data/accounts.json`，任何接口都只返回脱敏后的昵称/头像/状态，不回传凭据；
-  - 抖音连接时自动获取 ttwid 并在每次重连时自动更换，无需登录即可使用；如需登录态可在弹窗中粘贴 Cookie 保存复用。
+  - 需要登录态或登录后更稳的平台（抖音、快手、小红书、视频号）支持**浏览器陪看式登录**：点「浏览器登录」自动打开本机 Chrome / Edge 的原平台官方登录页，扫码或账号登录后自动检测并提取 Cookie 与账号资料，保存后关闭浏览器，并自动重连该平台房间；
+  - 也可随时手动粘贴 Cookie（B 站 / 快手 / 小红书会先校验有效性再保存），统一在房间间复用，不再需要每个房间重复粘贴；
+  - 登录态仅保存在本机 `data/accounts.json`，任何接口都只返回脱敏后的昵称/头像/状态，不回传凭据；浏览器登录的本地配置目录位于 `data/browser-profiles/`；
+  - 抖音连接时自动获取 ttwid 并在每次重连时自动更换，无需登录即可使用；快手无需登录也能通过匿名评论流看弹幕。
 - **可靠性**：连接失败分类处理（致命错误直接提示、可恢复错误指数退避重连最多 4 次）、房间配置持久化、启动自动恢复上次连接、事件环形缓冲（4000 条）+ 短窗口去重、单房间单次推流上限保护、静态资源路径穿越防护、前端全部使用 `textContent` 渲染防 XSS。
 - **会话导出**：一键导出当前房间、统计与事件为 JSON。
 
@@ -70,6 +74,9 @@
 │   ├─ DouyinConnector   抖音弹幕协议（真实，X-Bogus + protobuf）  │
 │   ├─ HuyaConnector     虎牙弹幕协议（真实，Tars）                │
 │   ├─ DouyuConnector    斗鱼弹幕协议（真实，STT）                 │
+│   ├─ XiaohongshuConnector 小红书 RWP（真实，edith 签名 + 游客会话）│
+│   ├─ KuaishouConnector 快手（真实，WebSocket / 匿名评论流）       │
+│   ├─ WeixinConnector   视频号（实验性，浏览器旁听 live/msg）      │
 │   └─ BridgeConnector   等待外部采集器推送                       │
 └───────────────▲────────────────────────────────────────────────┘
                 │ POST /api/ingest（外部采集器 / 浏览器插件 / 开放平台）
@@ -79,10 +86,12 @@
 
 ```
 AccountStore（data/accounts.json，权限 0600）
-  ├─ 扫码登录  qrcode/generate → qrcode/poll → Set-Cookie + refresh_token
-  ├─ 校验     x/web-interface/nav
-  └─ 续期     cookie/info → correspondPath(RSA-OAEP) → cookie/refresh → confirm/refresh
-             每 6 小时检查；需要刷新才调用，失败静默保留旧 Cookie
+  ├─ 扫码登录（B 站）  qrcode/generate → qrcode/poll → Set-Cookie + refresh_token
+  ├─ 浏览器登录        Chrome/Edge + CDP → 轮询 Cookie → 校验就绪 → 自动提取并保存
+  │                    （bilibili / douyin / kuaishou / xiaohongshu / weixin）
+  ├─ 校验              B 站 nav；快手 userinfo；小红书 user/me
+  └─ 续期              B 站 cookie/info → correspondPath(RSA-OAEP) → cookie/refresh → confirm/refresh
+                       每 6 小时检查；需要刷新才调用，失败静默保留旧 Cookie
 ```
 
 目录结构：
@@ -100,6 +109,9 @@ danmaku-hub/
 │  │  ├─ room.js              房间状态机、事件规范化、重连策略
 │  │  ├─ hub.js               房间/连接/推流/广播/配置持久化
 │  │  ├─ bilibili-auth.js     B 站扫码登录、Cookie 校验与续期协议
+│  │  ├─ xiaohongshu-auth.js  小红书 edith 会话（游客激活 / 令牌 / 用户信息）
+│  │  ├─ browser.js           本机 Chrome / Edge 探测、启动与 CDP 客户端
+│  │  ├─ browser-login.js     原平台登录页陪看式登录（轮询 Cookie 自动提取）
 │  │  └─ accounts.js          登录态仓库（持久化、定时检查、续期调度）
 │  └─ connectors/
 │     ├─ index.js             连接器工厂（REAL_CONNECTORS）
@@ -109,14 +121,19 @@ danmaku-hub/
 │     ├─ douyin.js            抖音弹幕协议实现（X-Bogus / protobuf）
 │     ├─ huya.js              虎牙弹幕协议实现（Tars）
 │     ├─ douyu.js             斗鱼弹幕协议实现（STT）
+│     ├─ xiaohongshu.js       小红书 RWP 弹幕协议实现
+│     ├─ xhs-sign.js          小红书 edith 签名（a1 / x-s / x-s-common）
+│     ├─ kuaishou.js          快手弹幕实现（protobuf WebSocket / 评论流）
+│     ├─ weixin.js            视频号连接器（浏览器旁听 live/msg）
 │     ├─ proto.js             极简 protobuf 读写器
 │     └─ tars.js              极简 Tars(JCE) 读写器
 ├─ public/
 │  ├─ index.html  overlay.html
 │  └─ assets/ app.css app.js overlay.css overlay.js vendor/qrcode.js（MIT）
-├─ test/run-tests.js          22 项单元 + 端到端测试
+├─ test/run-tests.js          29 项单元 + 端到端测试
 ├─ data/config.json           运行时生成：房间配置与推流令牌
 ├─ data/accounts.json         运行时生成：平台登录态（仅本机，权限 0600）
+├─ data/browser-profiles/     运行时生成：浏览器登录使用过的本地配置目录
 └─ docs/screenshots/          界面截图
 ```
 
@@ -172,29 +189,40 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 
 | 平台 | 真实连接（real） | 模拟弹幕（demo） | 外部推流（bridge） | 登录态 |
 | --- | --- | --- | --- | --- |
-| 哔哩哔哩 | ✅ 内置协议 | ✅ | ✅ | 扫码登录（自动保存 + 自动续期），也可手动粘贴 |
-| 抖音 | ✅ 内置协议 | ✅ | ✅ | 免登录（自动获取并更换 ttwid），可选粘贴 Cookie |
+| 哔哩哔哩 | ✅ 内置协议 | ✅ | ✅ | 扫码登录（自动保存 + 自动续期）或浏览器登录，也可手动粘贴 |
+| 抖音 | ✅ 内置协议 | ✅ | ✅ | 免登录（自动获取并更换 ttwid）；可选浏览器登录 / 粘贴 Cookie 提升握手通过率 |
+| 快手 | ✅ 内置协议（匿名评论流 / 登录后 WebSocket） | ✅ | ✅ | 可选：浏览器登录（登录后走 WebSocket，多出点赞/礼物/分享） |
+| 小红书 | ✅ 内置协议（游客可听，风控时需登录） | ✅ | ✅ | 可选：浏览器登录 / 粘贴 Cookie（游客被风控时推荐） |
+| 微信视频号 | ✅ 实验性（浏览器旁听 live/msg） | ✅ | ✅ | 需浏览器登录「视频号助手」并正在开播 |
 | 虎牙 | ✅ 内置协议 | ✅ | ✅ | 免登录 |
 | 斗鱼 | ✅ 内置协议 | ✅ | ✅ | 免登录 |
-| 快手 / 微信视频号 / 小红书 | —（匿名取不到流地址/需签名，未内置） | ✅ | ✅ | — |
 | 自定义接入 | — | — | ✅ | — |
 
-### 登录态管理（扫码登录 / 持久化 / 自动续期）
+### 登录态管理（浏览器登录 / 扫码登录 / 持久化 / 自动续期）
 
-在「添加直播源」弹窗里选择平台 + 真实连接后，需要登录态的平台（目前为 B 站）会显示登录区：
+在「添加直播源」弹窗里选择平台 + 真实连接后，需要登录态才会显示登录区；顶部是账号区（已登录时显示头像、昵称与状态，可「检查登录态 / 立即续期 / 重新登录 / 退出登录」），下方仍保留「手动粘贴 Cookie」入口。
+
+**浏览器登录（陪看式，适用于 bilibili / douyin / kuaishou / xiaohongshu / weixin）**
+
+1. 点「浏览器登录」→ 服务端用本机 Chrome / Edge 打开该平台的**官方登录页**（独立配置目录 `data/browser-profiles/<platform>`），在浏览器窗口中扫码或账号登录即可；
+2. 服务端每秒通过 DevTools 协议读取该页面的 Cookie，按平台判定登录就绪（如 B 站需有 `SESSDATA` 并通过 `nav` 校验；抖音需有 `sessionid`；快手需有 `kuaishou.server.web_st` + `userId` 并通过 `userinfo` 校验；小红书需有 `a1` + `web_session` 并通过 `user/me` 校验；视频号助手需已跳转到 `/platform` 管理页）；
+3. 就绪后自动提取整串 Cookie 写入本机 `data/accounts.json`（`source: "browser"`），关闭浏览器窗口；页面提示登录成功并自动让该平台在连房间用新凭据重连；
+4. 中途可点「取消登录」或关闭弹窗（会关闭浏览器并结束本次登录）；90 秒无操作自动关闭（页面提示超时）。若本机未安装 Chrome / Edge，会明确提示（也可用环境变量 `DANMAKU_BROWSER` 指定浏览器可执行文件）。
+
+**B 站扫码登录（免开浏览器）**
 
 1. 点「扫码登录」→ 服务端调用 B 站官方扫码接口生成二维码，页面内直接展示，用**哔哩哔哩 App** 扫码并在手机上确认；
-2. 登录成功后服务端从响应头 `Set-Cookie` 自动提取 `SESSDATA / bili_jct / DedeUserID / DedeUserID__ckMd5 / sid` 等 Cookie，同时保存 `refresh_token`，写入本机 `data/accounts.json`（权限 0600）；页面显示已登录账号的昵称与头像；
-3. 之后每次添加 B 站真实房间都自动复用这份登录态，无需重复填写；续期成功后，正在连接中的 B 站房间会自动用新 Cookie 重连；
-4. 后台每 6 小时检查一次（也可点「立即续期」）：先请求 `cookie/info` 判断是否需要刷新，只有返回需要刷新时才执行 `cookie/refresh`（`correspondPath` 由内置公钥 RSA-OAEP-SHA256 加密生成，`refresh_csrf` 从 `correspond` 页面解析），再用新 `bili_jct` + 旧 `refresh_token` 调用 `confirm/refresh` 作废旧凭据；网络异常时静默保留旧 Cookie；
-5. 登录态失效时卡片提示「已过期」，重新扫码即可；「退出登录」清除本机保存的凭据。
+2. 登录成功后服务端从响应头 `Set-Cookie` 自动提取 `SESSDATA / bili_jct / DedeUserID / DedeUserID__ckMd5 / sid` 等 Cookie，同时保存 `refresh_token`，写入 `data/accounts.json`（权限 0600）；
+3. 后台每 6 小时检查一次（也可点「立即续期」）：先请求 `cookie/info` 判断是否需要刷新，只有返回需要刷新时才执行 `cookie/refresh`（`correspondPath` 由内置公钥 RSA-OAEP-SHA256 加密生成，`refresh_csrf` 从 `correspond` 页面解析），再用新 `bili_jct` + 旧 `refresh_token` 调用 `confirm/refresh` 作废旧凭据；网络异常时静默保留旧 Cookie。
 
-补充说明：
+**手动粘贴 Cookie 与通用规则**
 
-- 手动粘贴的 Cookie 会先经 `nav` 接口校验，通过后同样保存到 `data/accounts.json` 并跨房间复用；但手动 Cookie 没有 `refresh_token`，无法自动续期，到期后需重新登录。
-- 凭据仅存在本机，所有 `/api/accounts*` 接口只返回 `{loggedIn, uname, avatar, status, refreshable, updatedAt, checkedAt}` 等脱敏信息，不会把 Cookie 或 `refresh_token` 回传给浏览器，也不会写入日志。
+- 手动粘贴的 Cookie 会先校验再保存：B 站走 `nav`、快手走 `userinfo`、小红书走 `user/me`（至少含 `a1` 与已登录的 `web_session`）；抖音只保存。校验通过后同样跨房间复用；手动 Cookie 没有 `refresh_token`，无法自动续期。
+- 凭据仅存在本机，所有 `/api/accounts*` 接口只返回 `{loggedIn, uname, avatar, source, status, refreshable, updatedAt, checkedAt}` 等脱敏信息，不会把 Cookie 或 `refresh_token` 回传给浏览器，也不会写入日志。
 - `refresh_token` 只能由一个客户端持有续期，多个工具同时刷新同一账号会互相顶掉；如同时使用其他 B 站工具，建议只在这里或其他工具其中一处开启续期。
-- 抖音无需登录态：连接时会自动请求直播页拿 `ttwid`，每次重连都会换新；如遇握手被拒绝，可在弹窗里粘贴浏览器访问 `live.douyin.com` 时的 Cookie，保存后同样跨房间复用。
+- 账号状态：`valid` 已校验有效、`saved` 已保存（免登录校验平台）、`expired` 已失效需重新登录；「检查登录态」对快手 / 小红书 / B 站可手动触发一次校验。
+- 抖音无需登录态：连接时会自动请求直播页拿 `ttwid`，每次重连都会换新；如遇握手被拒绝，可浏览器登录或粘贴浏览器访问 `live.douyin.com` 时的 Cookie。
+- 视频号的登录配置目录同时被连接器复用（`data/browser-profiles/weixin`），登录一次后添加视频号真实房间即可直接旁听，无需重复登录；登录过期时房间会提示重新登录。
 
 ### 各平台内置连接器
 
@@ -202,9 +230,12 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 - **抖音**：`live.douyin.com/<房间号>` 页面取真实 `roomId`、`ttwid`、开播状态 → 本地生成 `X-Bogus` 签名（13 段 k=v 取 md5 → 自定义字符表 + RC4）→ 连接 `webcast/im/push/v2` WebSocket（gzip + protobuf `PushFrame`）→ 每 10 秒 `hb` 心跳、按 `logId` 回 `ack` → 解析 `WebcastChatMessage / GiftMessage / MemberMessage / LikeMessage / SocialMessage / RoomUserSeqMessage`，礼物价格按 1 抖币 = 0.1 元换算，含粉丝团与财富等级。
 - **虎牙**：`mp.huya.com` 取主播 `uid` 与开播状态 → 连接 `wsapi.huya.com`（Tars 编码的 `baseinfo`）→ 命令 16 订阅 `live:<uid>` / `chat:<uid>` → 解析命令 7（单条）与命令 22（分组批量）推送，`uri`：1400 弹幕、8006 人气、6501 礼物（金豆，1 元 = 1000 金豆）、6111 进房 → 每 30 秒命令 33 心跳。Tars 编解码由项目内 `tars.js` 自实现。
 - **斗鱼**：`open.douyucdn.cn` 取标题/开播状态/人气 → 连接 `wss://danmuproxy.douyu.com:8506`（689 类型 STT 包，`loginreq` + `joingroup gid=-9999`）→ 每 45 秒 `mrkl` 心跳 → 拆分粘包并解析 STT（`@S` → `/`、`@A` → `@`）→ `chatmsg / uenter / dgb / rss / oni`（人气支持「1.4万」换算），弹幕用户带等级、粉丝牌与头像。
-- 公共约定：房间号必须为纯数字；主播未开播、房间不存在、房间号格式错误会以明确原因停在异常状态（不盲目重连）；网络类错误按指数退避最多重连 4 次；单条消息解析异常不影响整条连接。
+- **小红书**：解析直播间 ID（`xiaohongshu.com/livestream/<数字>` 或纯数字）→ 有登录 Cookie 时用 `a1 + web_session`，否则申请游客会话（本地生成 `a1 / webId`，`POST login/activate` 换 `web_session`，`GET celestial/lt` 带头 `c_device_id` 换弹幕令牌 `a_lt`）→ 所有 edith 请求带本地实现的 `x-s`（`XYS_` + 自定义 base64，含 a1、时间戳、md5 摘要与 CRC 校验）与 `x-s-common` 指纹头 → 连接 `wss://apppush-rws.xiaohongshu.com/rwp`，依次发送 auth / register / join 帧（每步等待 `code=0` 回执）→ 每 8 秒链路 ping、每 30 秒直播心跳 → 解 `t=4` 推送帧（base64 → JSON `roomMsg` → `customData`）映射弹幕 / 进场 / 点赞（含连击数）/ 礼物（薯币按 1 薯币 ≈ 0.1 元）/ 关注 / 分享。若激活接口返回风控（`code=-1` 或「当前网络存在风险」），错误提示会明确建议更换网络或在浏览器登录后使用登录态重试。
+- **快手**：请求 `live.kuaishou.com/u/<快手号>` 页面，从内嵌 `window.__INITIAL_STATE__`（含 `undefined`，沙箱求值）取 `liveStreamId`、主播昵称/头像、开播状态与在线人数；未开播/不存在会直接报错。已登录（或页面状态自带 token）时调用 `websocketinfo` 换 token 并连接弹幕 WebSocket：`CSWebEnterRoom` 进房、每 20 秒 `CSWebHeartbeat` 心跳，解析 `SCWebFeedPush`（gzip 或明文 protobuf：弹幕、点赞、礼物、分享、系统公告、在线人数）。匿名或取不到 token 时自动降级为**移动端实时评论流轮询**（`livev.m.chenzhongtech.com/wap/live/feed`，响应需二次 JSON 解析），匿名即可收到真实弹幕与在线人数。
+- **微信视频号（实验性）**：视频号没有可直接连接的公开弹幕通道，弹幕来自「视频号助手」直播管理页自身的轮询接口 `mmfinderassistant-bin/live/msg`。连接器复用登录时保存的 `data/browser-profiles/weixin` 配置目录启动**无头** Chrome / Edge 打开 `channels.weixin.qq.com/platform/live/liveBuild`，通过 DevTools 协议旁听该接口的 JSON 响应（`msgList`：评论 / 进场；`appMsgList`：礼物 / 连击礼物 / 点赞，礼物按 10 微信豆 = 1 元换算）并转成标准事件，同时更新在线人数。未登录（被重定向到登录页）会明确提示先扫码登录；已登录但未开播时提示确认正在开播。
+- 公共约定：B 站 / 抖音 / 虎牙 / 斗鱼房间号必须为纯数字，小红书填直播间 ID 或直播链接，快手填快手号或直播间链接，视频号填任意标识（用于区分房间，实际采集当前登录账号的直播间）；主播未开播、房间不存在、格式错误会以明确原因停在异常状态（不盲目重连）；网络类错误按指数退避最多重连 4 次；单条消息解析异常不影响整条连接。
 
-**其他平台走外部推流**：先在界面添加一个 `bridge` 房间（房间标识自定义，可选填推流令牌 `token` 存在房间 `options.token`），再由采集器推送：
+**外部推流（bridge）**：如果某个平台协议变动或你想接入第三方采集器 / 浏览器插件 / 开放平台，都可以走独立于内置连接器的外部推流：先在界面添加一个 `bridge` 房间（房间标识自定义，可选填推流令牌 `token` 存在房间 `options.token`），再由采集器推送：
 
 ```bash
 curl -X POST http://127.0.0.1:8787/api/ingest \
@@ -275,11 +306,14 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 | GET | `/api/platforms` | 平台与模式列表 |
 | GET | `/api/settings` | 全局设置：浮层配置、平台别名，以及主题/类型/扩展项的可选项元数据 |
 | PUT · PATCH | `/api/settings` | 更新全局设置，可只传部分字段（如 `{overlay:{theme:"neon"}}` 或 `{platformAliases:{douyin:"抖音直播"}}`），保存后通过 WS 广播 `settings` |
-| GET | `/api/accounts` | 各平台登录态（脱敏视图） |
+| GET | `/api/accounts` | 各平台登录态（脱敏视图）与各平台浏览器登录状态 `browserLogin` |
 | POST | `/api/accounts/bilibili/qrcode` | 生成 B 站扫码登录二维码 `{key, url}`（前端把 `url` 渲染成二维码） |
 | GET | `/api/accounts/bilibili/qrcode?key=...` | 轮询扫码状态：`waiting / scanned / expired / success / error`，成功后自动保存登录态 |
-| POST | `/api/accounts/:platform/cookie` | 手动保存 Cookie `{cookie}`；B 站会先请求 `nav` 校验，抖音只保存 |
-| POST | `/api/accounts/:platform/refresh` | 立即检查并续期；返回检查结果 `{account, result}` |
+| POST | `/api/accounts/:platform/browser-login` | 启动浏览器陪看式登录（打开原平台登录页），返回 `{state}`；不支持平台 400、未找到浏览器 400 |
+| GET | `/api/accounts/:platform/browser-login` | 查询登录状态 `{state:{status,message}, account}`；`status`：`idle / waiting / success / error / cancelled` |
+| DELETE | `/api/accounts/:platform/browser-login` | 取消本次浏览器登录并关闭浏览器窗口 |
+| POST | `/api/accounts/:platform/cookie` | 手动保存 Cookie `{cookie}`；B 站走 `nav`、快手走 `userinfo`、小红书走 `user/me` 校验，抖音只保存 |
+| POST | `/api/accounts/:platform/refresh` | 立即检查并续期（B 站续期；快手 / 小红书校验）；返回 `{account, result}` |
 | DELETE | `/api/accounts/:platform` | 清除该平台登录态（退出登录） |
 | POST | `/api/rooms` | 添加房间 `{platform, roomId, label?, mode, options?}` 并自动连接；真实模式下传入的 `options.cookie` 会转存登录态仓库，不落房间配置 |
 | POST | `/api/rooms/:key/connect` · `/disconnect` | 连接 / 断开，`:key` 形如 `bilibili:9001001`（需 URL 编码） |
@@ -295,17 +329,23 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 
 ## 八、测试
 
-`npm test` 共 22 项，全部通过：
+`npm test` 共 29 项，全部通过：
 
 - 单元：
   - B 站协议包明文编解码、zlib/brotli 压缩多包粘连解码、6 类 B 站命令映射；
   - 事件模型字段收敛（含头像/舰长/会员等扩展字段）与金额计算、Store 去重/统计/礼物榜/热词/自适应分钟窗口、浮层配置与平台别名归一化；
-  - 平台注册表与连接器工厂（抖音/虎牙/斗鱼支持 real，快手仍拒绝 real）；
+  - 平台注册表与连接器工厂（B 站 / 抖音 / 虎牙 / 斗鱼 / 小红书 / 快手 / 视频号 共 7 个平台支持 real，登录提示齐全）；
   - 虎牙协议：baseinfo Tars 编码、订阅/心跳帧、命令 17 回执、命令 7 推送、弹幕/礼物/进房/人气解析（含金豆换算）；
   - 抖音协议：X-Bogus 稳定输出与字符表、64 位 `logId` 的 BigInt varint 不截断、心跳/ack 帧、页面解析（忽略导航 title / `$undefined`）、用户/粉丝团/礼物消息、gzip + PushFrame 拆帧；
   - 斗鱼协议：STT 封包、粘包拆分、字段解析与 `@S/@A` 转义、人数「万」换算；
   - B 站登录态：Set-Cookie 解析（SESSDATA 含逗号不截断）、`data.url` 兜底、`correspondPath` 256 位 hex、扫码状态机、完整续期链路（`cookie/info → correspond → cookie/refresh → confirm/refresh`，校验新 `bili_jct` 与旧 `refresh_token` 的使用）；
-  - AccountStore：持久化到 `data/accounts.json`、脱敏视图不含凭据、重新加载恢复、无效手动 Cookie 拒绝、有效 Cookie 补全资料、失效标记 expired、可选平台只存不校验、清除。
+  - AccountStore：持久化到 `data/accounts.json`、脱敏视图不含凭据、重新加载恢复、无效手动 Cookie 拒绝、有效 Cookie 补全资料、失效标记 expired、可选平台只存不校验、清除；浏览器登录保存（`source: "browser"`、缺资料沿用旧昵称头像）与快手 / 小红书登录态校验分支；
+  - 小红书签名：`a1` 长度与时间戳前缀、`webId = md5(a1)`、签名原文拼接（GET 参数排序且保留逗号 / POST 拼 body）、`x-s` 解码结构（`xhs-pc-web`、`mns0301_` 前缀）、`x-s-common` 含 a1 与 b1 指纹、缺失 a1 报错；
+  - 小红书会话：游客激活（`login/activate` → `web_session` → `celestial/lt`、半寿期缓存、`code=-1` 透传）、Cookie 会话缺 `web_session` 报错、令牌未登录 `needsLogin`、`user/me` 资料解析；
+  - 小红书连接器：房间号/链接解析、auth/register/join/heartbeat/ping 帧结构、ack 解析、`customData` 各类事件映射（弹幕/进场/点赞/礼物/关注/分享/忽略心跳）、`t=4` 推送帧解析；
+  - 快手连接器：快手号/链接解析、内含 `undefined` 的 `__INITIAL_STATE__` 沙箱求值与房间信息提取、人数文本换算、双层 JSON 评论流解析与评论映射、protobuf 进房/心跳往返、`SCWebFeedPush` 各字段解析；
+  - 视频号连接器：`live/msg` 响应解析（弹幕 / 进场 / 普通礼物 / 连击礼物 / 点赞，微信豆换算与默认礼物名）；
+  - BrowserLoginManager（注入假浏览器与假 CDP 客户端）：打开原平台登录页、Cookie 未就绪保持等待、就绪后提取 Cookie 回调并关闭浏览器、取消、超时、不支持平台与无浏览器报错。
 - 端到端（临时端口 + 临时数据目录）：
   - 健康检查与初始快照；
   - WebSocket 握手、快照、`room/event/stats` 增量推送；
@@ -314,7 +354,7 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
   - 断开后停止产出、重连恢复、移除房间写回配置；
   - 全局设置：浮层样式与扩展项持久化、别名归一化、快照携带、WS 广播；
   - B 站真实连接错误路径（非数字房间号、不存在房间/风控提示）、平台不支持的模式校验；
-  - 登录态接口：保存可选 Cookie、脱敏返回、写盘、不支持的平台/空 Cookie 校验、清除；
+  - 登录态接口：保存可选 Cookie、脱敏返回、写盘、不支持的平台/空 Cookie 校验、浏览器登录状态查询/取消/不支持平台、清除；
   - 参数校验、静态资源 MIME、路径穿越防护、未知接口 404 JSON。
 
 ---
@@ -337,9 +377,13 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 | --- | --- |
 | ![添加直播源](docs/screenshots/modal.png) | ![外部推流提示](docs/screenshots/modal-bridge.png) |
 
-| B 站扫码登录（自动保存登录态并定时续期） |
-| --- |
-| ![扫码登录](docs/screenshots/login-qr.png) |
+| B 站扫码登录（自动保存登录态并定时续期） | 多平台登录区（浏览器登录 / 扫码登录 / 手动 Cookie） |
+| --- | --- |
+| ![扫码登录](docs/screenshots/login-qr.png) | ![B 站登录区](docs/screenshots/login-bilibili.png) |
+
+| 快手真实连接登录区（匿名可听，登录后可走 WebSocket） | 视频号真实连接登录区（视频号助手登录后旁听） |
+| --- | --- |
+| ![快手登录区](docs/screenshots/login-kuaishou.png) | ![视频号登录区](docs/screenshots/login-weixin.png) |
 
 | 礼物筛选视图 | OBS 浮层（示意底色，实际透明） |
 | --- | --- |
@@ -349,11 +393,14 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 
 ## 十、已知边界与扩展方向
 
-- 真实连接协议（抖音 X-Bogus、虎牙 Tars、斗鱼 STT、B 站弹幕与 Cookie 续期）均来自对各平台 Web 端公开行为的逆向整理，非官方开放接口，平台随时可能调整；如遇握手被拒或字段变化，请优先使用 `bridge` 外部推流。
-- 快手/视频号/小红书暂未内置真实连接：匿名页面无法拿到直播流/签名参数，或依赖登录与风控，统一走 `bridge`。
-- 斗鱼礼物（`dgb` 消息）不含单价，礼物价值记为 0；抖音、虎牙礼物单价按公开换算（1 抖币 = 0.1 元、1000 金豆 = 1 元）估算，可能与实际活动价存在偏差。
+- 真实连接协议（抖音 X-Bogus、虎牙 Tars、斗鱼 STT、快手 protobuf、小红书 RWP 与 edith 签名、B 站弹幕与 Cookie 续期）均来自对各平台 Web 端公开行为的逆向整理，非官方开放接口，平台随时可能调整；如遇握手被拒或字段变化，请优先使用 `bridge` 外部推流。
+- **小红书风控**：游客会话激活（`login/activate`）与令牌接口带 IP / 环境风控，部分网络会直接返回 `code=-1` 或跳转「当前网络存在风险（300012）」；此时连接器会提示更换网络，或在弹窗中「浏览器登录」小红书后带着登录态 Cookie 重连。游客/登录态令牌均按半寿期缓存并自动重取。
+- **快手通道差异**：匿名只能走移动端评论流（弹幕 + 在线人数，约 3 秒一轮），点赞 / 礼物 / 分享需要在弹窗中登录快手（登录态下走 WebSocket 通道，`websocketinfo` 换取 token）；匿名通道下礼物名称只能显示为 `快手礼物#<id>`。
+- **视频号（实验性）**：依赖本机 Chrome / Edge 与「视频号助手」登录态，只能在账号正在开播时采集，且采集的是账号维度的直播消息（房间号仅用于区分）；建议专用小号并保持登录。弹幕延迟取决于管理页自身轮询频率。无浏览器环境会直接报错提示。
+- **浏览器登录**：会真实启动一个本机 Chrome / Edge 窗口（独立配置目录 `data/browser-profiles/<platform>`，保留在该目录的登录态请按账号凭据同等对待，已在 `.gitignore` 中随 `data/` 排除）。取消登录或关闭弹窗会关闭该窗口；若你手动关闭了窗口，登录会在下一次轮询时以「登录窗口已关闭」结束。B 站浏览器登录不会拿到 `refresh_token`（仅扫码登录支持自动续期）。
+- 斗鱼礼物（`dgb` 消息）不含单价，礼物价值记为 0；抖音、虎牙、小红书、视频号礼物单价按公开换算（1 抖币 = 0.1 元、1000 金豆 = 1 元、1 薯币 ≈ 0.1 元、10 微信豆 = 1 元）估算，可能与实际活动价存在偏差。
 - B 站真实连接受 `-352` 风控影响，需要登录态（推荐扫码登录，至少也要有 `buvid3` 的 Cookie）；手动粘贴的 Cookie 无法自动续期。`refresh_token` 同一账号只应在一个客户端续期，避免多客户端互踢。
-- 登录态（Cookie / `refresh_token`）仅保存在本机 `data/accounts.json`（权限 0600），等同账号凭据：请勿把该文件提交到版本库（已在 `.gitignore` 中排除）、不要使用主账号、不要把本服务直接暴露到公网。
+- 登录态（Cookie / `refresh_token`）与浏览器配置目录仅保存在本机 `data/accounts.json`（权限 0600）与 `data/browser-profiles/`，等同账号凭据：请勿提交到版本库（已在 `.gitignore` 中排除）、不要使用主账号、不要把本服务直接暴露到公网。
 - 事件与统计为内存态（环形缓冲 4000 条），重启后清空；房间配置与登录态持久化。需要落库可在 `Hub.handleConnectorEvent` 后追加写入。
 - 单进程单看板，无鉴权；默认仅监听 `127.0.0.1`，如需局域网访问请自行加反向代理与访问控制，并通过房间 `options.token` 或 `ingestToken` 保护推流入口。
-- 后续可扩展：快手/视频号真实 Connector（需处理签名与风控）、音效/语音播报、敏感词过滤与禁言联动、抽奖/礼物统计组件、SQLite 落库与历史回放。
+- 后续可扩展：快手扫码登录（`id.kuaishou.com` 的 QR 接口需 sig4/hxfalcon 签名，目前统一走浏览器陪看式登录）、视频号不再依赖浏览器的纯协议采集、音效/语音播报、敏感词过滤与禁言联动、抽奖/礼物统计组件、SQLite 落库与历史回放。

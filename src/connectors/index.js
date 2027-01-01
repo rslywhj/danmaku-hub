@@ -6,6 +6,9 @@ const { BilibiliConnector } = require('./bilibili');
 const { DouyinConnector } = require('./douyin');
 const { HuyaConnector } = require('./huya');
 const { DouyuConnector } = require('./douyu');
+const { XiaohongshuConnector } = require('./xiaohongshu');
+const { KuaishouConnector } = require('./kuaishou');
+const { WeixinConnector } = require('./weixin');
 const { PLATFORMS } = require('../core/platforms');
 
 /** 各平台内置的真实连接器实现 */
@@ -14,6 +17,9 @@ const REAL_CONNECTORS = {
   douyin: DouyinConnector,
   huya: HuyaConnector,
   douyu: DouyuConnector,
+  xiaohongshu: XiaohongshuConnector,
+  kuaishou: KuaishouConnector,
+  weixin: WeixinConnector,
 };
 
 /** 根据平台 + 接入方式选择连接器实现 */

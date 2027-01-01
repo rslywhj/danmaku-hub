@@ -10,6 +10,7 @@ const { Hub } = require('./src/core/hub');
 const { serveStatic } = require('./src/static');
 const { PLATFORMS, MODES } = require('./src/core/platforms');
 const { AccountStore } = require('./src/core/accounts');
+const { BrowserLoginManager } = require('./src/core/browser-login');
 const biliAuth = require('./src/core/bilibili-auth');
 
 const PORT = Number(process.env.PORT || 8787);
@@ -28,6 +29,15 @@ let hub;
 accounts.on('updated', ({ platform, change }) => {
   ws.broadcast({ type: 'accounts', accounts: accounts.listSafe() });
   if ((change === 'added' || change === 'refreshed') && hub) hub.handleAccountUpdate(platform);
+});
+
+// 原平台登录页「陪看式」登录：打开本机浏览器，轮询 Cookie，登录成功后自动提取并持久化
+const browserLogin = new BrowserLoginManager({
+  dataDir: DATA_DIR,
+  log: (level, msg) => log(level, msg),
+  onSuccess: async (platform, result) => {
+    accounts.setFromBrowser(platform, result);
+  },
 });
 
 function log(level, msg) {
@@ -140,10 +150,10 @@ async function handleApi(req, res, url) {
     /* ---------------- 平台登录态（扫码登录 / 持久化 / 自动续期） ---------------- */
 
     if (pathname === '/api/accounts' && method === 'GET') {
-      return sendJson(res, 200, { accounts: accounts.listSafe() });
+      return sendJson(res, 200, { accounts: accounts.listSafe(), browserLogin: browserLogin.statuses() });
     }
 
-    const accountMatch = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/(qrcode|cookie|refresh))?$/);
+    const accountMatch = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/(qrcode|cookie|refresh|browser-login))?$/);
     if (accountMatch) {
       const platform = decodeURIComponent(accountMatch[1]);
       const action = accountMatch[2];
@@ -153,6 +163,20 @@ async function handleApi(req, res, url) {
       }
       if (!action && method === 'DELETE') {
         return sendJson(res, 200, accounts.remove(platform));
+      }
+      if (action === 'browser-login' && method === 'POST') {
+        const state = await browserLogin.start(platform);
+        return sendJson(res, 200, { state });
+      }
+      if (action === 'browser-login' && method === 'GET') {
+        return sendJson(res, 200, {
+          state: browserLogin.status(platform),
+          account: accounts.getSafe(platform),
+        });
+      }
+      if (action === 'browser-login' && method === 'DELETE') {
+        const state = await browserLogin.cancel(platform);
+        return sendJson(res, 200, { state });
       }
       if (action === 'qrcode' && method === 'POST') {
         if (platform !== 'bilibili') return sendJson(res, 400, { error: '该平台暂不支持扫码登录' });
@@ -306,6 +330,7 @@ async function shutdown(signal) {
   shuttingDown = true;
   log('info', `收到 ${signal}，正在保存配置并退出…`);
   ws.close();
+  try { await browserLogin.stopAll(); } catch (_) { /* noop */ }
   try { await hub.shutdown(); } catch (_) { /* noop */ }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 800).unref();

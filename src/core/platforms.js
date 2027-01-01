@@ -28,13 +28,25 @@ const PLATFORMS = {
   },
   kuaishou: {
     id: 'kuaishou', name: '快手', short: '快手', color: '#FF7A1A', abbr: '快',
-    modes: ['demo', 'bridge'],
-    roomHint: '快手号 / 直播间房间号',
+    modes: ['real', 'demo', 'bridge'],
+    roomHint: '快手号（live.kuaishou.com/u/ 后面的部分，如 3x7cff8hm8b9uwi）',
+    cookieTip: {
+      label: '手动粘贴 Cookie',
+      tag: '可选',
+      placeholder: 'kuaishou.server.web_st=...; kwfv1=...;',
+      hint: '不填也能连接：匿名可用移动端实时评论流（弹幕 + 在线人数）。登录后（粘贴含 kwfv1 与 kuaishou.server.web_st 的网页 Cookie）可走 WebSocket 通道，额外获得点赞、礼物与分享事件。Cookie 仅保存在本机 data/accounts.json。',
+    },
   },
   weixin: {
     id: 'weixin', name: '微信视频号', short: '视频号', color: '#07C160', abbr: '视',
-    modes: ['demo', 'bridge'],
-    roomHint: '视频号昵称 / 直播间 ID',
+    modes: ['real', 'demo', 'bridge'],
+    roomHint: '视频号昵称 / 直播间标识（真实连接会旁听当前登录账号的直播消息）',
+    cookieTip: {
+      label: '视频号助手登录态',
+      tag: '需登录',
+      placeholder: '',
+      hint: '实验性连接：需先点上方「浏览器登录」在视频号助手（channels.weixin.qq.com）用微信扫码登录，并确保该账号正在开播、本机装有 Chrome / Edge。连接时会复用该登录态在后台无头浏览器旁听直播消息（弹幕 / 进场 / 礼物 / 点赞）；无需手动粘贴 Cookie。登录态仅保存在本机 data/accounts.json 与 data/browser-profiles/weixin。',
+    },
   },
   huya: {
     id: 'huya', name: '虎牙直播', short: '虎牙', color: '#F5A623', abbr: '虎',
@@ -48,8 +60,14 @@ const PLATFORMS = {
   },
   xiaohongshu: {
     id: 'xiaohongshu', name: '小红书直播', short: '小红书', color: '#EF4444', abbr: '薯',
-    modes: ['demo', 'bridge'],
-    roomHint: '小红书号 / 直播间 ID',
+    modes: ['real', 'demo', 'bridge'],
+    roomHint: '小红书直播间 ID（xiaohongshu.com/livestream/ 后面的数字）或完整直播链接',
+    cookieTip: {
+      label: '手动粘贴 Cookie',
+      tag: '可选',
+      placeholder: 'a1=...; web_session=...;',
+      hint: '游客模式即可收听（自动申请游客 web_session 与弹幕令牌）。若提示「当前网络存在风险」或想提升稳定性，可在浏览器登录小红书后粘贴 Cookie（至少含 a1 与 web_session），保存后各房间自动复用。Cookie 仅保存在本机 data/accounts.json。',
+    },
   },
   bridge: {
     id: 'bridge', name: '自定义接入', short: '自定义', color: '#818CF8', abbr: '桥',
