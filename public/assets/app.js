@@ -69,6 +69,8 @@
     wsOnline: false,
     roomsSig: '',
     chipsSig: '',
+    accounts: {},
+    qr: { key: '', timer: null, polling: false },
     modal: { platform: 'bilibili', mode: 'demo', submitting: false },
     settings: {
       overlay: { ...FALLBACK_OVERLAY, types: [...FALLBACK_OVERLAY.types], platforms: [], extras: { ...FALLBACK_OVERLAY.extras } },
@@ -187,6 +189,11 @@
         state.events = [];
         renderFeed();
         break;
+      case 'accounts':
+        state.accounts = msg.accounts || {};
+        if (!els.addModal || els.addModal.classList.contains('hidden')) break;
+        renderAccountBox();
+        break;
       default: break;
     }
   }
@@ -197,6 +204,7 @@
     state.platforms = new Map();
     for (const p of snap.platforms || []) state.platforms.set(p.id, p);
     state.modes = snap.modes || {};
+    state.accounts = snap.accounts || {};
     if (snap.settings) applySettingsLocal(snap.settings);
     state.events = Array.isArray(snap.events) ? snap.events.slice() : [];
     state.stats = snap.stats || null;
@@ -844,6 +852,7 @@
 
   function closeModal() {
     if (state.modal.submitting) return;
+    stopQr();
     els.addModal.classList.add('hidden');
   }
 
@@ -873,9 +882,19 @@
     const pf = state.platforms.get(state.modal.platform);
     if (!pf) return;
     const { platform, mode } = state.modal;
+    stopQr();
     els.inputRoomId.placeholder = pf.roomHint || '请输入房间号';
-    const showCookie = platform === 'bilibili' && mode === 'real';
+    const showCookie = !!(mode === 'real' && pf.cookieTip);
     els.cookieField.classList.toggle('hidden', !showCookie);
+    if (showCookie) {
+      const tip = pf.cookieTip;
+      els.cookieLabel.textContent = tip.label || '平台 Cookie';
+      els.cookieTag.textContent = tip.tag || '';
+      els.cookieTag.style.display = tip.tag ? '' : 'none';
+      els.inputCookie.placeholder = tip.placeholder || '';
+      els.cookieHint.textContent = tip.hint || '';
+    }
+    renderAccountBox();
     const showBridge = mode === 'bridge';
     els.bridgeHint.classList.toggle('hidden', !showBridge);
     if (showBridge) {
@@ -897,6 +916,192 @@ Content-Type: application/json
     }
   }
 
+  /* ---------------- 平台登录态（扫码登录 / 自动续期） ---------------- */
+
+  function accountStatusText(acc) {
+    if (!acc || !acc.loggedIn) return '';
+    if (acc.status === 'expired') return '登录态已过期，请重新登录';
+    if (acc.status === 'saved') return 'Cookie 已保存';
+    if (acc.refreshable) return '已登录 · 已启用自动续期';
+    return '已登录 · 手动粘贴（到期后需重新登录）';
+  }
+
+  function renderAccountBox() {
+    const box = els.accountBox;
+    if (!box) return;
+    if (els.cookieField.classList.contains('hidden')) {
+      box.innerHTML = '';
+      box.classList.add('hidden');
+      return;
+    }
+    const platform = state.modal.platform;
+    const acc = (state.accounts && state.accounts[platform]) || null;
+    let html = '';
+    if (platform === 'bilibili') {
+      if (acc && acc.loggedIn && acc.status !== 'expired') {
+        const avatar = acc.avatar
+          ? `<img class="acc-avatar" src="${esc(acc.avatar)}" alt="" referrerpolicy="no-referrer">`
+          : '<span class="acc-avatar fallback">哔</span>';
+        html = `<div class="acc-main">
+            ${avatar}
+            <div class="acc-text">
+              <b>${esc(acc.uname || '已登录账号')}</b>
+              <span class="acc-sub">${esc(accountStatusText(acc))}</span>
+            </div>
+            <div class="acc-actions">
+              <button type="button" class="btn small ghost" data-acc="refresh" ${acc.refreshable ? '' : 'disabled title="仅扫码登录支持自动续期"'}>立即续期</button>
+              <button type="button" class="btn small ghost" data-acc="logout">退出登录</button>
+            </div>
+          </div>`;
+      } else {
+        const title = acc && acc.loggedIn && acc.status === 'expired'
+          ? 'B 站登录态已过期，请重新扫码'
+          : '使用哔哩哔哩 App 扫码登录';
+        html = `<div class="acc-main">
+            <div class="acc-text">
+              <b>${esc(title)}</b>
+              <span class="acc-sub">自动保存登录态并定时续期，无需手动复制 Cookie</span>
+            </div>
+            <div class="acc-actions">
+              <button type="button" class="btn small primary" data-acc="login">扫码登录</button>
+            </div>
+          </div>`;
+      }
+    } else if (acc && acc.loggedIn) {
+      html = `<div class="acc-main">
+          <div class="acc-text">
+            <b>${esc(acc.uname || '已保存平台 Cookie')}</b>
+            <span class="acc-sub">${esc(accountStatusText(acc))}</span>
+          </div>
+          <div class="acc-actions">
+            <button type="button" class="btn small ghost" data-acc="logout">清除</button>
+          </div>
+        </div>`;
+    } else if (platform === 'douyin') {
+      html = '<div class="acc-note">抖音无需登录：连接时自动获取 ttwid，并在每次重连时自动更换；如需登录态可在下方粘贴 Cookie，保存后各房间自动复用。</div>';
+    }
+    box.innerHTML = html;
+    box.classList.toggle('hidden', !html);
+  }
+
+  function stopQr() {
+    if (state.qr.timer) clearInterval(state.qr.timer);
+    state.qr.key = '';
+    state.qr.timer = null;
+    state.qr.polling = false;
+    if (els.qrPanel) els.qrPanel.classList.add('hidden');
+  }
+
+  function setQrStatus(title, sub) {
+    els.qrStatus.textContent = title;
+    els.qrSub.textContent = sub || '';
+  }
+
+  function renderQr(text) {
+    if (typeof window.qrcode !== 'function') {
+      els.qrBox.textContent = '二维码组件加载失败';
+      return;
+    }
+    const qr = window.qrcode(0, 'M');
+    qr.addData(text);
+    qr.make();
+    els.qrBox.innerHTML = qr.createSvgTag({ cellSize: 5, margin: 8, scalable: true });
+    const svg = els.qrBox.querySelector('svg');
+    if (svg) {
+      svg.removeAttribute('width');
+      svg.removeAttribute('height');
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', '哔哩哔哩登录二维码');
+    }
+  }
+
+  async function startQrLogin() {
+    stopQr();
+    els.qrPanel.classList.remove('hidden');
+    els.accountBox.classList.add('hidden');
+    els.qrBox.innerHTML = '';
+    setQrStatus('正在生成二维码…', '');
+    try {
+      const res = await fetch('/api/accounts/bilibili/qrcode', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.key || !data.url) throw new Error(data.error || `生成二维码失败（HTTP ${res.status}）`);
+      state.qr.key = data.key;
+      renderQr(data.url);
+      setQrStatus('请使用哔哩哔哩 App 扫码登录', '打开 B 站 App 右上角「扫一扫」，扫码并在手机上确认登录');
+      state.qr.timer = setInterval(pollQr, 2000);
+    } catch (err) {
+      setQrStatus('生成二维码失败', err.message || '请稍后重试');
+    }
+  }
+
+  async function pollQr() {
+    const key = state.qr.key;
+    if (!key || state.qr.polling) return;
+    state.qr.polling = true;
+    try {
+      const res = await fetch(`/api/accounts/bilibili/qrcode?key=${encodeURIComponent(key)}`);
+      const data = await res.json().catch(() => ({}));
+      if (state.qr.key !== key) return;
+      if (data.state === 'waiting') return;
+      if (data.state === 'scanned') {
+        setQrStatus('已扫码，请在手机上确认登录', '在哔哩哔哩 App 中点击「确认登录」');
+        return;
+      }
+      if (data.state === 'expired') {
+        stopQr();
+        els.qrPanel.classList.remove('hidden');
+        setQrStatus('二维码已过期', '请点击「刷新二维码」重新获取');
+        return;
+      }
+      if (data.state === 'success') {
+        stopQr();
+        if (data.account) state.accounts.bilibili = data.account;
+        renderAccountBox();
+        toast(`B 站登录成功${data.account && data.account.uname ? `：${data.account.uname}` : ''}，已保存登录态并启用自动续期`, 'ok');
+        return;
+      }
+      if (data.state === 'error') setQrStatus('扫码登录失败', data.message || '请点击「刷新二维码」重试');
+    } catch (_) {
+      /* 网络抖动：下一次轮询继续 */
+    } finally {
+      state.qr.polling = false;
+    }
+  }
+
+  async function handleAccountAction(action) {
+    const platform = state.modal.platform;
+    if (action === 'login') { startQrLogin(); return; }
+    if (action === 'logout') {
+      try {
+        const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}`, { method: 'DELETE' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        delete state.accounts[platform];
+        renderAccountBox();
+        toast('已清除保存的登录态');
+      } catch (err) {
+        toast(`清除失败：${err.message}`, 'err');
+      }
+      return;
+    }
+    if (action === 'refresh') {
+      try {
+        toast('正在检查并续期登录态…');
+        const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}/refresh`, { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.account) state.accounts[platform] = data.account;
+        renderAccountBox();
+        const r = data.result || {};
+        if (r.refreshed && r.valid !== false) toast('登录态已续期', 'ok');
+        else if (r.needsLogin) toast('登录态已失效，请重新扫码登录', 'err');
+        else if (r.error) toast(`检查失败：${r.error}`, 'err');
+        else toast('登录态有效，当前无需续期', 'ok');
+      } catch (err) {
+        toast(`续期失败：${err.message}`, 'err');
+      }
+    }
+  }
+
   function showFormError(message) {
     els.formError.textContent = message;
     els.formError.classList.remove('hidden');
@@ -913,13 +1118,14 @@ Content-Type: application/json
       els.inputRoomId.focus();
       return;
     }
-    if (mode === 'real' && platform === 'bilibili' && !/^\d+$/.test(roomId)) {
-      showFormError('B 站真实连接需要填写纯数字房间号');
+    const REAL_NUMERIC_PLATFORMS = { bilibili: true, douyin: true, huya: true, douyu: true };
+    if (mode === 'real' && REAL_NUMERIC_PLATFORMS[platform] && !/^\d+$/.test(roomId)) {
+      showFormError(`${pf.short || pf.name}真实连接需要填写纯数字房间号`);
       els.inputRoomId.focus();
       return;
     }
     const payload = { platform, roomId, label, mode };
-    if (mode === 'real' && platform === 'bilibili') {
+    if (mode === 'real') {
       const cookie = els.inputCookie.value.trim();
       if (cookie) payload.options = { cookie };
     }
@@ -1349,6 +1555,16 @@ Content-Type: application/json
       if (state.modal.mode === 'bridge') updateModalDynamic();
       els.formError.classList.add('hidden');
     });
+    els.accountBox.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-acc]');
+      if (!btn) return;
+      handleAccountAction(btn.dataset.acc);
+    });
+    els.qrRefresh.addEventListener('click', startQrLogin);
+    els.qrCancel.addEventListener('click', () => {
+      stopQr();
+      renderAccountBox();
+    });
 
     // 房间操作（事件委托）
     els.roomList.addEventListener('click', (e) => {
@@ -1498,6 +1714,16 @@ Content-Type: application/json
     els.inputLabel = $('#inputLabel');
     els.inputCookie = $('#inputCookie');
     els.cookieField = $('#cookieField');
+    els.cookieLabel = $('#cookieLabel');
+    els.cookieTag = $('#cookieTag');
+    els.cookieHint = $('#cookieHint');
+    els.accountBox = $('#accountBox');
+    els.qrPanel = $('#qrPanel');
+    els.qrBox = $('#qrBox');
+    els.qrStatus = $('#qrStatus');
+    els.qrSub = $('#qrSub');
+    els.qrRefresh = $('#qrRefresh');
+    els.qrCancel = $('#qrCancel');
     els.bridgeHint = $('#bridgeHint');
     els.formError = $('#formError');
     els.toasts = $('#toasts');

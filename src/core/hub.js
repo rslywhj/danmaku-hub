@@ -20,11 +20,12 @@ const DEFAULT_CONFIG = {
 };
 
 class Hub {
-  constructor({ store, broadcast, dataDir, log }) {
+  constructor({ store, broadcast, dataDir, log, accounts }) {
     this.store = store;
     this.broadcast = typeof broadcast === 'function' ? broadcast : () => {};
     this.dataDir = dataDir || path.join(__dirname, '..', '..', 'data');
     this.configPath = path.join(this.dataDir, 'config.json');
+    this.accounts = accounts || null;
     this.rooms = new Map();
     this.config = { ...DEFAULT_CONFIG, overlay: { ...OVERLAY_DEFAULTS, extras: { ...OVERLAY_DEFAULTS.extras } }, platformAliases: {} };
     this.saveTimer = null;
@@ -32,7 +33,10 @@ class Hub {
     this.statsDirty = false;
     this.sysSeq = 0;
     this.log = log || ((level, msg) => console.log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] [${level}] ${msg}`));
-    this.connectorContext = { log: this.log };
+    this.connectorContext = {
+      log: this.log,
+      getCookie: (platform) => (this.accounts ? this.accounts.getCookie(platform) : ''),
+    };
     this.startedAt = Date.now();
     this._loadConfig();
   }
@@ -145,6 +149,25 @@ class Hub {
     return settings;
   }
 
+  /* ---------------- 登录态 ---------------- */
+
+  listAccounts() {
+    return this.accounts ? this.accounts.listSafe() : {};
+  }
+
+  /** 登录态新增或自动续期后，让该平台使用登录态的在连房间按新凭据重连 */
+  handleAccountUpdate(platform) {
+    for (const room of this.rooms.values()) {
+      if (room.platform !== platform || room.mode !== 'real') continue;
+      const wasLive = room.status === 'live' || room.status === 'connecting' || room.status === 'reconnecting';
+      if (!wasLive) continue;
+      room.disconnect({ silent: true, persist: false })
+        .then(() => room.connect({ silent: true }))
+        .catch(() => {});
+      this.log('info', `登录态已更新，房间 ${room.key} 将使用新凭据重新连接`);
+    }
+  }
+
   /* ---------------- 房间管理 ---------------- */
 
   keyOf(platform, roomId) {
@@ -175,7 +198,7 @@ class Hub {
     if (this.rooms.has(key)) throw this._err(409, '该平台房间已存在');
 
     const cleanOptions = {};
-    if (platform === 'bilibili' && typeof options.cookie === 'string' && options.cookie.trim()) {
+    if (typeof options.cookie === 'string' && options.cookie.trim()) {
       cleanOptions.cookie = options.cookie.trim().slice(0, 4000);
     }
     if (typeof options.token === 'string' && options.token.trim()) {
@@ -332,6 +355,7 @@ class Hub {
       platforms: Object.values(PLATFORMS),
       modes: MODES,
       settings: this.getSettings(),
+      accounts: this.listAccounts(),
     };
   }
 

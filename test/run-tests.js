@@ -16,6 +16,15 @@ const { Store } = require('../src/core/store');
 const { encodePacket, decodePackets, BilibiliConnector } = require('../src/connectors/bilibili');
 const { normalizeEvent } = require('../src/core/room');
 const { normalizeOverlay, normalizeAliases, OVERLAY_DEFAULTS } = require('../src/core/overlay');
+const { PLATFORMS } = require('../src/core/platforms');
+const { createConnector, REAL_CONNECTORS } = require('../src/connectors');
+const { TarsWriter, TarsReader } = require('../src/connectors/tars');
+const { ProtoReader, ProtoWriter, eachField } = require('../src/connectors/proto');
+const huya = require('../src/connectors/huya');
+const douyin = require('../src/connectors/douyin');
+const douyu = require('../src/connectors/douyu');
+const biliAuth = require('../src/core/bilibili-auth');
+const { AccountStore } = require('../src/core/accounts');
 
 let passed = 0;
 function ok(name) { passed++; console.log(`  ✓ ${name}`); }
@@ -30,6 +39,28 @@ async function test(name, fn) {
 }
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function mockResponse({ status = 200, json, text = '', cookies = [] } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { getSetCookie: () => cookies },
+    json: async () => (typeof json === 'function' ? json() : (json === undefined ? {} : json)),
+    text: async () => (typeof text === 'function' ? text() : text),
+  };
+}
+
+function mockFetch(routes) {
+  return async (url, opts = {}) => {
+    const target = String(url);
+    for (const [pattern, handler] of routes) {
+      if (target.includes(pattern)) {
+        return typeof handler === 'function' ? handler(target, opts) : handler;
+      }
+    }
+    throw new Error(`未预期的请求：${target}`);
+  };
+}
 
 async function main() {
   console.log('单元测试');
@@ -186,6 +217,381 @@ async function main() {
       normalizeAliases({ bilibili: '  小破站  ', douyin: '   ', kuaishou: '一二三四五六七八九十十一十二十三', unknown: 'x' }),
       { bilibili: '小破站', kuaishou: '一二三四五六七八九十十一' },
     );
+  });
+
+  await test('平台注册表：抖音 / 虎牙 / 斗鱼支持内置真实连接', () => {
+    for (const p of ['bilibili', 'douyin', 'huya', 'douyu']) {
+      assert.ok(PLATFORMS[p].modes.includes('real'), `${p} 应支持 real 模式`);
+      assert.strictEqual(typeof REAL_CONNECTORS[p], 'function', `${p} 应有真实连接器`);
+      const Cls = createConnector({ platform: p, mode: 'real', roomId: '1' });
+      assert.strictEqual(Cls, REAL_CONNECTORS[p]);
+    }
+    assert.ok(!PLATFORMS.kuaishou.modes.includes('real'));
+    assert.throws(() => createConnector({ platform: 'kuaishou', mode: 'real' }), /暂未内置真实连接/);
+    for (const p of ['bilibili', 'douyin', 'kuaishou', 'weixin', 'huya', 'douyu', 'xiaohongshu', 'bridge']) {
+      assert.ok(PLATFORMS[p], `缺少平台 ${p}`);
+    }
+  });
+
+  await test('虎牙协议：baseinfo / 订阅 / 帧解析 / 弹幕 / 礼物 / 进房', () => {
+    const decoded = Buffer.from(decodeURIComponent(huya.encodeBaseinfo('abc123')), 'base64');
+    const rb = new TarsReader(decoded);
+    assert.strictEqual(rb.readInt(0), 0);
+    assert.strictEqual(rb.readString(1), 'abc123');
+    assert.ok(rb.readString(2).startsWith('webh5&'));
+
+    const sub = new TarsReader(huya.buildSubscribe('1394575534'));
+    assert.strictEqual(sub.readInt(0), 16);
+    assert.ok(sub.readBytes(1).length > 0);
+    const keep = new TarsReader(huya.buildKeepalive());
+    assert.strictEqual(keep.readInt(0), 33);
+
+    // 命令 17 订阅回执
+    const ackPayload = new TarsWriter();
+    ackPayload.writeInt(0, 0);
+    const ack = new TarsWriter();
+    ack.writeInt(0, 17);
+    ack.writeBytes(1, ackPayload.toBuffer());
+    assert.deepStrictEqual(huya.parseFrame(ack.toBuffer()), { cmd: 17, err: 0 });
+
+    // 弹幕消息体
+    const chatInner = new TarsWriter();
+    chatInner.writeInt(0, 1001);
+    chatInner.writeString(2, '夜航星');
+    chatInner.writeString(4, 'https://i/a.png');
+    const chat = new TarsWriter();
+    chat.writeStruct(0, chatInner.toBuffer());
+    chat.writeString(3, '虎牙弹幕测试');
+    const color = new TarsWriter();
+    color.writeInt(0, 16777215);
+    chat.writeStruct(6, color.toBuffer());
+    const chatBody = chat.toBuffer();
+    assert.deepStrictEqual(huya.decodeChat(chatBody), {
+      uid: '1001', nick: '夜航星', avatar: 'https://i/a.png', content: '虎牙弹幕测试', color: 16777215,
+    });
+
+    // 命令 7 单条推送
+    const pushPayload = new TarsWriter();
+    pushPayload.writeInt(0, 0);
+    pushPayload.writeInt(1, 1400);
+    pushPayload.writeBytes(2, chatBody);
+    const frame = new TarsWriter();
+    frame.writeInt(0, 7);
+    frame.writeBytes(1, pushPayload.toBuffer());
+    const parsed = huya.parseFrame(frame.toBuffer());
+    assert.strictEqual(parsed.cmd, 7);
+    assert.strictEqual(parsed.items.length, 1);
+    assert.strictEqual(parsed.items[0].uri, 1400);
+    assert.strictEqual(huya.decodeChat(parsed.items[0].body).content, '虎牙弹幕测试');
+
+    // 礼物（字段按 tag 升序）
+    const gift = new TarsWriter();
+    gift.writeInt(2, 2);
+    gift.writeInt(4, 555);
+    gift.writeString(6, '送礼观众');
+    gift.writeInt(9, 3);
+    gift.writeString(20, '宝图');
+    gift.writeInt(41, 10000);
+    const g = huya.decodeGift(gift.toBuffer());
+    assert.strictEqual(g.name, '宝图');
+    assert.strictEqual(g.count, 2);
+    assert.strictEqual(g.combo, 3);
+    assert.strictEqual(g.uid, '555');
+    assert.strictEqual(g.nick, '送礼观众');
+    assert.ok(Math.abs(g.unit - 5) < 1e-9, '10000 金豆 / 2 份 / 1000 = 5 元');
+    assert.strictEqual(huya.decodeGift(Buffer.alloc(0)), null);
+
+    const enter = new TarsWriter();
+    enter.writeInt(0, 8888);
+    enter.writeString(1, '路人甲');
+    assert.deepStrictEqual(huya.decodeEnter(enter.toBuffer()), { uid: '8888', nick: '路人甲' });
+    const pop = new TarsWriter();
+    pop.writeInt(0, 123456);
+    assert.strictEqual(huya.decodePopularity(pop.toBuffer()), 123456);
+  });
+
+  await test('抖音协议：X-Bogus / 心跳 / ack / 拆帧 / 页面解析 / 礼物与用户', () => {
+    const ALPHA = 'Dkdpgh4ZKsQB80/Mfvw36XI1R25+WUAlEi7NLboqYTOPuzmFjJnryx9HVGcaStCe';
+    const stub = '0123456789abcdef0123456789abcdef';
+    const sig = douyin.xbogus(stub, 1, 7, 123);
+    assert.strictEqual(sig.length, 16);
+    assert.ok([...sig].every((ch) => ALPHA.includes(ch)), '输出应只含自定义字符表');
+    assert.strictEqual(sig, douyin.xbogus(stub, 1, 7, 123), '参数相同时签名稳定');
+    assert.throws(() => douyin.xbogus('short', 1, 1, 1), /32 位 md5/);
+    assert.strictEqual(douyin.signature('7725601613020236559', '1234567890123').length, 16);
+    assert.ok(douyin.buildQuery('7725601613020236559', '1234567890123', 1700000000000).includes('signature='));
+
+    // 心跳帧
+    const hr = new ProtoReader(douyin.hbFrame());
+    assert.ok(hr.next());
+    assert.strictEqual(hr.field(), 7);
+    assert.strictEqual(hr.readString(), 'hb');
+
+    // ack 保留 64 位 logId（BigInt 不截断）
+    const logId = 7725601613020236559n;
+    const ar = new ProtoReader(douyin.ackFrame(logId, 'ext-1'));
+    let gotLog = 0n;
+    let gotExt = '';
+    while (ar.next()) {
+      if (ar.field() === 2) gotLog = ar.readVarint();
+      else if (ar.field() === 7) gotExt = ar.readString();
+      else ar.skip();
+    }
+    assert.strictEqual(gotLog, logId);
+    assert.strictEqual(gotExt, 'ext-1');
+
+    // 页面解析：忽略导航 title，只认 <title>/og:title；*$undefined* 视为空
+    const html = '<html><head><title>某主播的直播间 - 抖音直播</title></head><body>'
+      + '{"nickname":"$undefined","title":"广告投放","image":1}'
+      + '<script>{"roomId\\":\\"7725601613020236559\\",\\"status\\":2}</script></body></html>';
+    const page = douyin.parseRoomPage(html);
+    assert.strictEqual(page.roomId, '7725601613020236559');
+    assert.strictEqual(page.nick, '');
+    assert.strictEqual(page.title, '某主播的直播间 - 抖音直播');
+    assert.strictEqual(page.status, 2);
+    assert.strictEqual(douyin.parseRoomPage('<html></html>').roomId, '');
+
+    // 用户 / 粉丝团
+    const user = new ProtoWriter()
+      .varintField(1, 1001n)
+      .stringField(3, '抖音观众')
+      .varintField(6, 15)
+      .bytesField(9, new ProtoWriter().stringField(1, 'https://p/avatar.png').toBuffer())
+      .bytesField(24, new ProtoWriter().bytesField(1, new ProtoWriter()
+        .stringField(1, '粉丝团A').varintField(2, 7).varintField(3, 2).toBuffer()).toBuffer())
+      .toBuffer();
+    const u = douyin.parseUser(user);
+    assert.strictEqual(u.id, '1001');
+    assert.strictEqual(u.name, '抖音观众');
+    assert.strictEqual(u.level, 15);
+    assert.strictEqual(u.avatar, 'https://p/avatar.png');
+    assert.deepStrictEqual(u.medal, { name: '粉丝团A', level: 7 });
+
+    // 礼物消息
+    const giftMsg = new ProtoWriter()
+      .bytesField(7, user)
+      .varintField(4, 1)
+      .varintField(5, 2)
+      .varintField(6, 2)
+      .bytesField(15, new ProtoWriter().stringField(16, '小心心').varintField(12, 10).toBuffer())
+      .toBuffer();
+    const gm = douyin.parseGiftMessage(giftMsg);
+    assert.strictEqual(gm.giftName, '小心心');
+    assert.strictEqual(gm.count, 2);
+    assert.strictEqual(gm.diamond, 10);
+    assert.strictEqual(gm.user.name, '抖音观众');
+
+    // PushFrame → gzip → Response → Message
+    const chatMsg = new ProtoWriter().bytesField(2, user).stringField(3, '抖音弹幕测试').toBuffer();
+    const msg = new ProtoWriter().stringField(1, 'WebcastChatMessage').bytesField(2, chatMsg).toBuffer();
+    const resp = new ProtoWriter().bytesField(1, msg).stringField(5, 'ext-ack').varintField(9, 1).toBuffer();
+    const frame = new ProtoWriter().varintField(2, logId).bytesField(8, zlib.gzipSync(resp)).toBuffer();
+    const dec = douyin.decodePushFrame(frame);
+    assert.strictEqual(dec.logId, logId);
+    assert.strictEqual(dec.needAck, true);
+    assert.strictEqual(dec.internalExt, 'ext-ack');
+    assert.strictEqual(dec.messages.length, 1);
+    assert.strictEqual(dec.messages[0].method, 'WebcastChatMessage');
+    let content = '';
+    eachField(dec.messages[0].body, (field, wire, r) => {
+      if (field === 3 && wire === 2) content = r.readString();
+    });
+    assert.strictEqual(content, '抖音弹幕测试');
+  });
+
+  await test('斗鱼协议：STT 封包 / 粘包拆分 / 消息解析 / 人数换算', () => {
+    const body1 = 'type@=loginreq/roomid@=9999/';
+    const body2 = 'type@=chatmsg/txt@=hello@Sworld@A/nn@=观众/uid@=42/level@=12/bnn@=粉丝牌/bl@=9/ic@=https:@S@Sexample.com@Sa.png/';
+    const a = douyu.serialize(body1);
+    const b = douyu.serialize(body2);
+    assert.strictEqual(a.readUInt32LE(0), body1.length + 9);
+    assert.strictEqual(a.length, body1.length + 13);
+    assert.strictEqual(a.readUInt16LE(8), 689);
+    const out = douyu.unpackPackets(Buffer.concat([a, b]));
+    assert.strictEqual(out.length, 2);
+    assert.strictEqual(out[0], body1);
+    assert.strictEqual(douyu.unpackPackets(Buffer.from([1, 2, 3])).length, 0);
+    const f = douyu.parseStt(out[1]);
+    assert.strictEqual(f.type, 'chatmsg');
+    assert.strictEqual(f.txt, 'hello/world@');
+    assert.strictEqual(f.nn, '观众');
+    assert.strictEqual(f.uid, '42');
+    assert.strictEqual(f.ic, 'https://example.com/a.png');
+    assert.strictEqual(douyu.parseCount('1.4万'), 14000);
+    assert.strictEqual(douyu.parseCount('3796814'), 3796814);
+    assert.strictEqual(douyu.parseCount(''), 0);
+  });
+
+  await test('B 站登录态：Cookie 解析 / correspondPath / 扫码轮询 / 自动续期流程', async () => {
+    const headers = {
+      getSetCookie: () => [
+        'SESSDATA=abc%2Cdef,xyz; Path=/; Domain=.bilibili.com; HttpOnly',
+        'bili_jct=csrf123; Path=/',
+        'DedeUserID=10086; Path=/',
+        'garbage',
+      ],
+    };
+    const parsed = biliAuth.parseSetCookies(headers);
+    assert.strictEqual(parsed.SESSDATA, 'abc%2Cdef,xyz', 'SESSDATA 值内的逗号不应被截断');
+    assert.strictEqual(parsed.bili_jct, 'csrf123');
+    assert.deepStrictEqual(biliAuth.cookieToMap('a=1; b=x=y'), { a: '1', b: 'x=y' });
+    assert.strictEqual(
+      biliAuth.cookieMapToString({ bili_jct: 'c', SESSDATA: 's', DedeUserID: '1' }),
+      'SESSDATA=s; bili_jct=c; DedeUserID=1',
+    );
+    assert.deepStrictEqual(
+      biliAuth.cookiesFromUrl('https://passport.biligame.com/x/passport-login/web/crossDomain?DedeUserID=1&SESSDATA=s2&bili_jct=c2&gourl=x'),
+      { SESSDATA: 's2', bili_jct: 'c2', DedeUserID: '1' },
+    );
+
+    const p1 = biliAuth.correspondPath(1700000000000);
+    const p2 = biliAuth.correspondPath(1700000000000);
+    assert.ok(/^[0-9a-f]{256}$/.test(p1), 'correspondPath 应为 256 位小写 hex');
+    assert.notStrictEqual(p1, p2, 'OAEP 带随机种子，每次密文不同');
+
+    assert.strictEqual((await biliAuth.pollQr('k', mockFetch([
+      ['qrcode/poll', mockResponse({ json: { code: 0, data: { code: 86101 } } })],
+    ]))).state, 'waiting');
+    assert.strictEqual((await biliAuth.pollQr('k', mockFetch([
+      ['qrcode/poll', mockResponse({ json: { code: 0, data: { code: 86090 } } })],
+    ]))).state, 'scanned');
+    assert.strictEqual((await biliAuth.pollQr('k', mockFetch([
+      ['qrcode/poll', mockResponse({ json: { code: 0, data: { code: 86038 } } })],
+    ]))).state, 'expired');
+
+    const qr = await biliAuth.generateQr(mockFetch([
+      ['qrcode/generate', mockResponse({ json: { code: 0, data: { qrcode_key: 'qk-1', url: 'https://account.bilibili.com/scan?qrcode_key=qk-1' } } })],
+    ]));
+    assert.deepStrictEqual(qr, { key: 'qk-1', url: 'https://account.bilibili.com/scan?qrcode_key=qk-1' });
+
+    const ok = await biliAuth.pollQr('qk-1', mockFetch([
+      ['qrcode/poll', mockResponse({
+        json: { code: 0, data: { code: 0, url: 'https://passport.biligame.com/crossDomain?SESSDATA=fromUrl&bili_jct=urlCsrf&DedeUserID=7', refresh_token: 'rt-1' } },
+        cookies: ['SESSDATA=sessSet; Path=/', 'bili_jct=csrfSet; Path=/', 'DedeUserID=7; Path=/'],
+      })],
+      ['web-interface/nav', mockResponse({ json: { code: 0, data: { isLogin: true, mid: 7, uname: '夜航星', face: 'https://i/face.png' } } })],
+    ]));
+    assert.strictEqual(ok.state, 'success');
+    assert.strictEqual(ok.cookie, 'SESSDATA=sessSet; bili_jct=csrfSet; DedeUserID=7', 'Set-Cookie 优先于 data.url');
+    assert.strictEqual(ok.refreshToken, 'rt-1');
+    assert.strictEqual(ok.profile.uname, '夜航星');
+
+    // cookie/info：无需刷新
+    const noNeed = await biliAuth.refreshIfNeeded({ cookie: 'SESSDATA=s; bili_jct=c', refreshToken: 'rt' }, mockFetch([
+      ['cookie/info', mockResponse({ json: { code: 0, data: { refresh: false, timestamp: 1 } } })],
+    ]));
+    assert.deepStrictEqual(noNeed, { refreshed: false });
+    // cookie/info：已失效
+    const dead = await biliAuth.refreshIfNeeded({ cookie: 'SESSDATA=s; bili_jct=c', refreshToken: 'rt' }, mockFetch([
+      ['cookie/info', mockResponse({ json: { code: -101, message: '账号未登录', data: null } })],
+    ]));
+    assert.deepStrictEqual(dead, { needsLogin: true });
+    // 无 refresh_token 的手动 Cookie 不续期
+    assert.deepStrictEqual(await biliAuth.refreshIfNeeded({ cookie: 'SESSDATA=s; bili_jct=c', refreshToken: '' }, mockFetch([])), { refreshed: false });
+
+    // 完整续期链路
+    const oldCookie = 'SESSDATA=old; bili_jct=oldCsrf; DedeUserID=7';
+    const rr = await biliAuth.refreshIfNeeded({ cookie: oldCookie, refreshToken: 'rt-old' }, mockFetch([
+      ['cookie/info', (url) => {
+        assert.ok(url.includes('csrf=oldCsrf'));
+        return mockResponse({ json: { code: 0, data: { refresh: true, timestamp: 1700000000000 } } });
+      }],
+      ['/correspond/1/', (url) => {
+        assert.ok(/\/correspond\/1\/[0-9a-f]{256}$/.test(url));
+        return mockResponse({ text: '<html><body><div id="1-name">rcsrf-9</div></body></html>' });
+      }],
+      ['cookie/refresh', (url, opts) => {
+        assert.strictEqual(opts.method, 'POST');
+        const p = new URLSearchParams(opts.body);
+        assert.strictEqual(p.get('csrf'), 'oldCsrf');
+        assert.strictEqual(p.get('refresh_csrf'), 'rcsrf-9');
+        assert.strictEqual(p.get('source'), 'main_web');
+        assert.strictEqual(p.get('refresh_token'), 'rt-old');
+        return mockResponse({
+          json: { code: 0, data: { refresh_token: 'rt-new' } },
+          cookies: ['SESSDATA=new; Path=/', 'bili_jct=newCsrf; Path=/'],
+        });
+      }],
+      ['confirm/refresh', (url, opts) => {
+        const p = new URLSearchParams(opts.body);
+        assert.strictEqual(p.get('csrf'), 'newCsrf', 'confirm 应使用新 bili_jct');
+        assert.strictEqual(p.get('refresh_token'), 'rt-old', 'confirm 应使用旧 refresh_token');
+        assert.ok(String(opts.headers.Cookie).includes('SESSDATA=new'));
+        return mockResponse({ json: { code: 0 } });
+      }],
+    ]));
+    assert.strictEqual(rr.refreshed, true);
+    assert.strictEqual(rr.refreshToken, 'rt-new');
+    assert.strictEqual(rr.cookie, 'SESSDATA=new; bili_jct=newCsrf; DedeUserID=7');
+  });
+
+  await test('AccountStore：登录态持久化、脱敏、校验续期与清理', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'danmaku-acc-'));
+    const fetchImpl = async (url, opts = {}) => {
+      const target = String(url);
+      if (target.includes('web-interface/nav')) {
+        const cookie = String((opts.headers && opts.headers.Cookie) || '');
+        if (cookie.includes('valid=1')) {
+          return mockResponse({ json: { code: 0, data: { isLogin: true, mid: 42, uname: '测试账号', face: 'https://i/f.png' } } });
+        }
+        return mockResponse({ json: { code: -101, data: { isLogin: false } } });
+      }
+      if (target.includes('cookie/info')) {
+        return mockResponse({ json: { code: 0, data: { refresh: false, timestamp: 1 } } });
+      }
+      throw new Error(`未预期的请求：${target}`);
+    };
+    const store = new AccountStore({ dataDir: dir, fetchImpl, autoStart: false });
+    const saved = store.setFromQr('bilibili', {
+      cookie: 'SESSDATA=abc; bili_jct=def',
+      refreshToken: 'rt',
+      profile: { uid: '42', uname: '夜航星', avatar: 'https://i/a.png' },
+    });
+    assert.strictEqual(saved.loggedIn, true);
+    assert.strictEqual(saved.uname, '夜航星');
+    assert.strictEqual(saved.refreshable, true);
+    assert.ok(!('cookie' in saved) && !('refreshToken' in saved), '脱敏视图不得包含凭据');
+    assert.strictEqual(store.getCookie('bilibili'), 'SESSDATA=abc; bili_jct=def');
+    const file = path.join(dir, 'accounts.json');
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.strictEqual(raw.accounts.bilibili.refreshToken, 'rt');
+    assert.strictEqual(raw.accounts.bilibili.cookie, 'SESSDATA=abc; bili_jct=def');
+
+    // 重新加载：凭据仍在
+    const store2 = new AccountStore({ dataDir: dir, fetchImpl, autoStart: false });
+    assert.strictEqual(store2.getCookie('bilibili'), 'SESSDATA=abc; bili_jct=def');
+
+    // 手动粘贴：无效 Cookie 拒绝，有效则补全资料
+    await assert.rejects(() => store2.setManual('bilibili', 'SESSDATA=bad'), /无效|过期/);
+    const manual = await store2.setManual('bilibili', 'valid=1; SESSDATA=ok; bili_jct=csrf');
+    assert.strictEqual(manual.uname, '测试账号');
+    assert.strictEqual(manual.refreshable, false);
+    assert.strictEqual(manual.source, 'manual');
+    assert.strictEqual(manual.status, 'valid');
+
+    // 定时检查：有效 Cookie 保持不变
+    let r = await store2.checkPlatform('bilibili', { force: true });
+    assert.strictEqual(r.valid, true);
+    assert.strictEqual(store2.getSafe('bilibili').status, 'valid');
+
+    // 失效 Cookie 标记 expired
+    store2.setFromQr('bilibili', { cookie: 'SESSDATA=gone; bili_jct=x', refreshToken: '', profile: {} });
+    r = await store2.checkPlatform('bilibili', { force: true });
+    assert.strictEqual(r.needsLogin, true);
+    assert.strictEqual(store2.getSafe('bilibili').status, 'expired');
+
+    // 非登录必需平台（抖音）只保存不校验
+    const dy = await store2.setManual('douyin', 'ttwid=abc');
+    assert.strictEqual(dy.status, 'saved');
+    assert.strictEqual(store2.getCookie('douyin'), 'ttwid=abc');
+    assert.strictEqual((await store2.checkPlatform('douyin', { force: true })).skipped, true);
+
+    // 清除
+    store2.remove('bilibili');
+    assert.strictEqual(store2.getCookie('bilibili'), '');
+    assert.ok(!JSON.parse(fs.readFileSync(file, 'utf8')).accounts.bilibili);
+    await assert.rejects(() => store2.setManual('nope', 'x'), /不支持/);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   console.log('\n端到端测试（临时端口 + 临时数据目录）');
@@ -439,14 +845,38 @@ async function main() {
       assert.ok(room.error && (room.error.includes('房间') || room.error.includes('风控') || room.error.includes('Cookie')), room.error);
       await api('DELETE', `/api/rooms/${encodeURIComponent('bilibili:99999999999')}`);
 
-      const unsupported = await api('POST', '/api/rooms', { platform: 'douyin', roomId: '1', mode: 'real' });
-      assert.strictEqual(unsupported.status, 400);
+      const unsupported = await api('POST', '/api/rooms', { platform: 'kuaishou', roomId: '1', mode: 'real' });
+      assert.strictEqual(unsupported.status, 400, '未内置真实连接的平台应拒绝 real 模式');
+    });
+
+    await test('登录态接口：保存可选 Cookie、脱敏返回与清除', async () => {
+      const saved = await api('POST', '/api/accounts/douyin/cookie', { cookie: 'ttwid=abc; __ac_nonce=1' });
+      assert.strictEqual(saved.status, 200);
+      assert.strictEqual(saved.data.account.loggedIn, true);
+      assert.strictEqual(saved.data.account.source, 'manual');
+      assert.ok(!('cookie' in saved.data.account) && !('refreshToken' in saved.data.account), '接口不得回传凭据');
+      const list = await api('GET', '/api/accounts');
+      assert.ok(list.data.accounts.douyin && list.data.accounts.douyin.loggedIn);
+      const st = await api('GET', '/api/state');
+      assert.ok(st.data.accounts && st.data.accounts.douyin, '快照应包含脱敏登录态');
+      const accFile = JSON.parse(fs.readFileSync(path.join(tmpDir, 'accounts.json'), 'utf8'));
+      assert.strictEqual(accFile.accounts.douyin.cookie, 'ttwid=abc; __ac_nonce=1');
+
+      assert.strictEqual((await api('GET', '/api/accounts/nope')).status, 404);
+      assert.strictEqual((await api('POST', '/api/accounts/douyin/qrcode')).status, 400);
+      assert.strictEqual((await api('POST', '/api/accounts/douyin/cookie', { cookie: '' })).status, 400);
+      assert.strictEqual((await api('POST', '/api/accounts/douyin/refresh')).status, 200);
+
+      const del = await api('DELETE', '/api/accounts/douyin');
+      assert.strictEqual(del.status, 200);
+      const after = await api('GET', '/api/accounts');
+      assert.strictEqual(after.data.accounts.douyin, undefined);
     });
 
     await test('参数校验与静态资源', async () => {
       assert.strictEqual((await api('POST', '/api/rooms', { platform: 'nope', roomId: '1', mode: 'demo' })).status, 400);
       assert.strictEqual((await api('POST', '/api/rooms', { platform: 'bilibili', roomId: '', mode: 'demo' })).status, 400);
-      assert.strictEqual((await api('POST', '/api/rooms', { platform: 'huya', roomId: '1', mode: 'real' })).status, 400);
+      assert.strictEqual((await api('POST', '/api/rooms', { platform: 'kuaishou', roomId: '1', mode: 'real' })).status, 400);
       const html = await fetch(base + '/');
       assert.strictEqual(html.status, 200);
       assert.ok((await html.text()).includes('弹幕聚合台'));

@@ -9,6 +9,8 @@ const { Store } = require('./src/core/store');
 const { Hub } = require('./src/core/hub');
 const { serveStatic } = require('./src/static');
 const { PLATFORMS, MODES } = require('./src/core/platforms');
+const { AccountStore } = require('./src/core/accounts');
+const biliAuth = require('./src/core/bilibili-auth');
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -20,7 +22,13 @@ const MAX_BODY = 1024 * 1024;
 
 const store = new Store({ max: 4000 });
 const ws = new WsServer();
+const accounts = new AccountStore({ dataDir: DATA_DIR, log, autoStart: false });
 let hub;
+
+accounts.on('updated', ({ platform, change }) => {
+  ws.broadcast({ type: 'accounts', accounts: accounts.listSafe() });
+  if ((change === 'added' || change === 'refreshed') && hub) hub.handleAccountUpdate(platform);
+});
 
 function log(level, msg) {
   const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -129,6 +137,53 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, hub.snapshot());
     }
 
+    /* ---------------- 平台登录态（扫码登录 / 持久化 / 自动续期） ---------------- */
+
+    if (pathname === '/api/accounts' && method === 'GET') {
+      return sendJson(res, 200, { accounts: accounts.listSafe() });
+    }
+
+    const accountMatch = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/(qrcode|cookie|refresh))?$/);
+    if (accountMatch) {
+      const platform = decodeURIComponent(accountMatch[1]);
+      const action = accountMatch[2];
+      if (!PLATFORMS[platform]) return sendJson(res, 404, { error: '不支持的平台' });
+      if (!action && method === 'GET') {
+        return sendJson(res, 200, { account: accounts.getSafe(platform) });
+      }
+      if (!action && method === 'DELETE') {
+        return sendJson(res, 200, accounts.remove(platform));
+      }
+      if (action === 'qrcode' && method === 'POST') {
+        if (platform !== 'bilibili') return sendJson(res, 400, { error: '该平台暂不支持扫码登录' });
+        const qr = await biliAuth.generateQr();
+        return sendJson(res, 200, qr);
+      }
+      if (action === 'qrcode' && method === 'GET') {
+        if (platform !== 'bilibili') return sendJson(res, 400, { error: '该平台暂不支持扫码登录' });
+        const key = url.searchParams.get('key') || '';
+        if (!key) return sendJson(res, 400, { error: '缺少扫码 key' });
+        const result = await biliAuth.pollQr(key);
+        if (result.state !== 'success') {
+          const { cookies, cookie, refreshToken, profile, ...safe } = result;
+          return sendJson(res, 200, safe);
+        }
+        // 凭据只落盘到 data/accounts.json，不通过接口回传
+        const account = accounts.setFromQr(platform, result);
+        return sendJson(res, 200, { state: 'success', account });
+      }
+      if (action === 'cookie' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const account = await accounts.setManual(platform, body.cookie);
+        return sendJson(res, 200, { account });
+      }
+      if (action === 'refresh' && method === 'POST') {
+        const result = await accounts.checkPlatform(platform, { force: true });
+        return sendJson(res, 200, { account: accounts.getSafe(platform), result });
+      }
+      return sendJson(res, 405, { error: '接口方法不支持' });
+    }
+
     if (pathname === '/api/events' && method === 'GET') {
       const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
       return sendJson(res, 200, { events: store.recent(limit), stats: store.stats() });
@@ -136,7 +191,17 @@ async function handleApi(req, res, url) {
 
     if (pathname === '/api/rooms' && method === 'POST') {
       const body = await readJsonBody(req);
-      const room = hub.addRoom(body);
+      // 真实连接手动填写的 Cookie 统一收进登录态仓库持久化，避免散落在 config.json 里
+      let payload = body;
+      const manualCookie = body && body.mode === 'real' && body.options && typeof body.options.cookie === 'string'
+        ? body.options.cookie.trim()
+        : '';
+      if (manualCookie && PLATFORMS[body.platform]) {
+        await accounts.setManual(String(body.platform), manualCookie);
+        payload = { ...body, options: { ...body.options } };
+        delete payload.options.cookie;
+      }
+      const room = hub.addRoom(payload);
       await hub.connectRoom(room.key);
       return sendJson(res, 201, { room: room.toJSON() });
     }
@@ -206,7 +271,9 @@ hub = new Hub({
   broadcast: (msg) => ws.broadcast(msg),
   dataDir: DATA_DIR,
   log,
+  accounts,
 });
+accounts.start();
 
 server.on('upgrade', (req, socket) => {
   const url = new URL(req.url, 'http://localhost');

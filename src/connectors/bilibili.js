@@ -94,7 +94,7 @@ class BilibiliConnector extends BaseConnector {
   async connect() {
     const inputId = String(this.room.roomId || '').trim();
     if (!/^\d+$/.test(inputId)) throw fatal('B 站房间号必须为纯数字');
-    const cookie = String(this.room.options?.cookie || '').trim();
+    const cookie = this.cookieFor();
 
     // 1. 房间信息（校验房间并拿到真实房号）
     let info;
