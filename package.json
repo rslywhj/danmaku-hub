@@ -4,9 +4,23 @@
   "private": true,
   "description": "多平台直播弹幕聚合台：同时连接多个直播平台，统一弹幕、礼物、进场等事件并实时展示",
   "main": "server.js",
+  "bin": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/run-tests.js"
+    "test": "node test/run-tests.js",
+    "build:win": "pkg . --targets node22-win-x64 --output dist/danmaku-hub.exe"
+  },
+  "pkg": {
+    "assets": [
+      "public/**/*"
+    ],
+    "targets": [
+      "node22-win-x64"
+    ],
+    "outputPath": "dist"
+  },
+  "devDependencies": {
+    "@yao-pkg/pkg": "6.27.0"
   },
   "engines": {
     "node": ">=20"

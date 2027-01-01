@@ -3,6 +3,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const { URL } = require('url');
 const { WsServer } = require('./src/ws/ws-server');
 const { Store } = require('./src/core/store');
@@ -15,13 +16,57 @@ const { APP_PRESETS, extractAppCookies } = require('./src/core/app-bridge');
 const { fetchKuaishouMe } = require('./src/core/browser-login');
 const biliAuth = require('./src/core/bilibili-auth');
 
-const PORT = Number(process.env.PORT || 8787);
+const PKG_INFO = require('./package.json');
+const VERSION = PKG_INFO.version || '1.0.0';
+const IS_PACKAGED = !!process.pkg;
+const ARGV = process.argv.slice(1);
+function argFlag(name) { return ARGV.includes(name); }
+function argValue(name) {
+  const pref = name + '=';
+  const hit = ARGV.find((a) => a.startsWith(pref));
+  if (hit) return hit.slice(pref.length);
+  const i = ARGV.indexOf(name);
+  return i >= 0 && ARGV[i + 1] && !ARGV[i + 1].startsWith('--') ? ARGV[i + 1] : '';
+}
+
+const PORT = Number(argValue('--port') || process.env.PORT || 8787);
 const HOST = process.env.HOST || '127.0.0.1';
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const DATA_DIR = process.env.DANMAKU_DATA_DIR || path.join(ROOT, 'data');
+// 打包成单文件 exe 后内部快照只读：数据目录改到 exe 同目录的 data/（可用 DANMAKU_DATA_DIR 覆盖）
+const DATA_DIR = process.env.DANMAKU_DATA_DIR || (IS_PACKAGED ? path.join(path.dirname(process.execPath), 'data') : path.join(ROOT, 'data'));
+// 单文件 exe 默认启动后自动打开浏览器（--no-open 或 DANMAKU_OPEN=0 可关闭）；node 直接运行时只认 --open
+const AUTO_OPEN = argFlag('--open') || (IS_PACKAGED && !argFlag('--no-open') && process.env.DANMAKU_OPEN !== '0');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const MAX_BODY = 1024 * 1024;
+
+function localUrl() {
+  return `http://${HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST}:${PORT}`;
+}
+
+function openBrowser(url) {
+  try {
+    if (process.platform === 'win32') {
+      spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch (_) { /* 打开浏览器失败不影响服务 */ }
+}
+
+function probeExistingService(url, cb) {
+  const req = http.get(`${url}/api/health`, (res) => {
+    let body = '';
+    res.on('data', (c) => { body += c; });
+    res.on('end', () => {
+      try { cb(JSON.parse(body).ok === true); } catch (_) { cb(false); }
+    });
+  });
+  req.on('error', () => cb(false));
+  req.setTimeout(800, () => { req.destroy(); cb(false); });
+}
 
 const store = new Store({ max: 4000 });
 const ws = new WsServer();
@@ -172,7 +217,7 @@ async function handleApi(req, res, url) {
 
   try {
     if (pathname === '/api/health' && method === 'GET') {
-      return sendJson(res, 200, { ok: true, uptime: process.uptime(), rooms: hub.rooms.size, version: '1.0.0' });
+      return sendJson(res, 200, { ok: true, uptime: process.uptime(), rooms: hub.rooms.size, version: VERSION });
     }
 
     if (pathname === '/api/platforms' && method === 'GET') {
@@ -361,11 +406,37 @@ server.on('upgrade', (req, socket) => {
   ws.handleUpgrade(req, socket);
 });
 
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    const url = localUrl();
+    log('error', `端口 ${PORT} 已被占用，正在检查是否已有弹幕聚合台在运行…`);
+    probeExistingService(url, (running) => {
+      if (running) {
+        log('info', `检测到已有实例在运行：${url}${AUTO_OPEN ? '，直接打开浏览器' : ''}`);
+        if (AUTO_OPEN) openBrowser(url);
+        setTimeout(() => process.exit(0), AUTO_OPEN ? 1600 : 200);
+      } else {
+        log('error', `端口 ${PORT} 被其他程序占用：请换一个端口，例如 danmaku-hub.exe --port 8790（或设置环境变量 PORT）`);
+        setTimeout(() => process.exit(1), 300);
+      }
+    });
+    return;
+  }
+  log('error', `服务启动失败：${err && err.stack ? err.stack : err}`);
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
+  const url = localUrl();
   log('info', '====================================================');
-  log('info', `  弹幕聚合台已启动  http://${HOST}:${PORT}`);
-  log('info', `  OBS 浮层地址      http://${HOST}:${PORT}/overlay`);
+  log('info', `  弹幕聚合台已启动  ${url}  v${VERSION}${IS_PACKAGED ? '（Windows 便携版）' : ''}`);
+  log('info', `  OBS 浮层地址      ${url}/overlay`);
+  log('info', `  数据目录          ${DATA_DIR}`);
   log('info', '====================================================');
+  if (AUTO_OPEN) {
+    log('info', '即将自动打开浏览器（--no-open 可关闭）…');
+    setTimeout(() => openBrowser(url), 400);
+  }
   if (process.env.DANMAKU_NO_SEED === '1') return;
   if (!fs.existsSync(CONFIG_FILE)) {
     log('info', '首次启动，写入一组演示房间（模拟弹幕）');

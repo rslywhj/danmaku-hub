@@ -1,8 +1,12 @@
 # 弹幕聚合台 · Danmaku Hub
 
+[![CI](https://github.com/rslywhj/danmaku-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/rslywhj/danmaku-hub/actions/workflows/ci.yml)
+[![Release](https://github.com/rslywhj/danmaku-hub/actions/workflows/release.yml/badge.svg)](https://github.com/rslywhj/danmaku-hub/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/rslywhj/danmaku-hub)](https://github.com/rslywhj/danmaku-hub/releases/latest)
+
 > 同时接入多个直播平台的直播间，把弹幕、礼物、醒目留言、进场、关注、点赞、分享等事件统一成一套模型，实时聚合成一条弹幕流展示，并可输出透明的 OBS 浮层。
 
-本项目的设计参考了市面主流直播助手类桌面软件的通用形态与能力划分。实现完全原创，零第三方依赖，只需 Node.js ≥ 20，不包含任何第三方代码、资源或接口凭据。
+实现完全原创，运行时零第三方依赖（仅打包工具 `@yao-pkg/pkg` 作为开发依赖），可用 Node.js ≥ 20 直接运行，也可直接下载 **Windows 便携版 exe** 双击使用（见「Windows 便携版」）。
 
 ![主界面](docs/screenshots/dashboard.png)
 
@@ -138,6 +142,8 @@ danmaku-hub/
 │  ├─ index.html  overlay.html
 │  └─ assets/ app.css app.js overlay.css overlay.js vendor/qrcode.js（MIT）
 ├─ test/run-tests.js          35 项单元 + 端到端测试
+├─ .github/workflows/         CI（双平台测试）与 Release（构建 Windows exe 并发布）
+├─ dist/                      构建产物（已忽略）：danmaku-hub.exe
 ├─ data/config.json           运行时生成：房间配置与推流令牌
 ├─ data/accounts.json         运行时生成：平台登录态（仅本机，权限 0600）
 ├─ data/browser-profiles/     运行时生成：浏览器登录使用过的本地配置目录
@@ -157,6 +163,17 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 - 首次启动会自动写入 4 个演示房间（B 站 / 抖音 / 快手 / 小红书，均为模拟弹幕）并自动连接，打开页面即可看到聚合效果；删除 `data/config.json` 可恢复首次启动状态。
 - 可用环境变量：`PORT`（默认 8787）、`HOST`（默认 127.0.0.1）、`DANMAKU_DATA_DIR`（数据目录）。
 - 运行环境：Node.js ≥ 20（依赖内建 `fetch`、`WebSocket`、`zlib.brotliDecompressSync`），无需 `npm install`。
+
+### Windows 便携版（免安装 Node）
+
+到 [Releases](https://github.com/rslywhj/danmaku-hub/releases/latest) 下载 `danmaku-hub-win-x64.zip`（或单文件 `danmaku-hub.exe`），解压后双击 `danmaku-hub.exe` 即可：
+
+- 启动后自动打开浏览器进入看板（`--no-open` 或环境变量 `DANMAKU_OPEN=0` 可关闭）；数据目录固定在 exe 同目录的 `data/`（房间配置、登录态、浏览器配置都在其中，整个文件夹可直接拷走）；
+- 默认监听 `127.0.0.1:8787`。端口被占用时：若检测到已有实例在运行则直接打开浏览器，否则提示用 `--port` 换端口；
+- 命令行参数：`--port 8790` / `--port=8790` 换端口、`--no-open` 不自动打开浏览器（`--open` 在源码运行时强制打开）；环境变量 `PORT` / `HOST` / `DANMAKU_DATA_DIR` / `DANMAKU_NO_SEED` 同样有效；
+- 单文件约 58 MB（内嵌 Node.js 22 运行时与全部静态页面）；Windows 本机的 Chrome / Edge、「浏览器登录」「从直播姬导入」等功能照常可用；
+- 自行构建：`npm install`（仅安装打包工具 `@yao-pkg/pkg`）后执行 `npm run build:win`，产物在 `dist/danmaku-hub.exe`；
+- CI / 发布：`CI` 工作流在 Windows 与 Ubuntu 上运行全部测试；推送 `v*` 标签（或手动触发 `Release` 工作流并填写标签）会自动跑测试、构建 Windows exe、打包 zip 与 SHA256 校验和并发布到 GitHub Releases。
 
 ### OBS 浮层
 

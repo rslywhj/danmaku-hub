@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 发布标签（如 v1.0.0；标签不存在时会在默认分支上自动创建）
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 构建 Windows 可执行文件并发布
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 运行测试
+        run: npm test
+        env:
+          CI: true
+
+      - name: 构建 Windows 可执行文件
+        run: npm run build:win
+
+      - name: 打包发布资产（zip 与 SHA256 校验和）
+        shell: pwsh
+        run: |
+          Copy-Item README.md dist/README.md
+          Compress-Archive -Path dist/danmaku-hub.exe, dist/README.md -DestinationPath dist/danmaku-hub-win-x64.zip -Force
+          $exeHash = (Get-FileHash dist/danmaku-hub.exe -Algorithm SHA256).Hash.ToLower()
+          $zipHash = (Get-FileHash dist/danmaku-hub-win-x64.zip -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$exeHash  danmaku-hub.exe",
+            "$zipHash  danmaku-hub-win-x64.zip"
+          ) | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-ChildItem dist | Format-Table Name, Length -AutoSize
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: 发布 GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Danmaku Hub $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/danmaku-hub.exe dist/danmaku-hub-win-x64.zip dist/SHA256SUMS.txt --clobber

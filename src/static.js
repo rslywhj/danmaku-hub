@@ -37,11 +37,20 @@ function serveStatic(req, res, publicDir, pathname) {
     const type = MIME[ext] || 'application/octet-stream';
     const headers = {
       'Content-Type': type,
-      'Cache-Control': ext === '.html' ? 'no-cache' : 'no-cache',
+      'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
     };
-    res.writeHead(200, headers);
-    fs.createReadStream(filePath).pipe(res);
+    // 用 readFile 而不是 createReadStream：打包成单文件可执行程序时，内嵌资源通过 pkg 的 fs 补丁只能整块读取
+    fs.readFile(filePath, (readErr, buf) => {
+      if (readErr) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+      headers['Content-Length'] = buf.length;
+      res.writeHead(200, headers);
+      res.end(buf);
+    });
   });
 }
 

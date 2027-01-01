@@ -1648,10 +1648,14 @@ async function main() {
 
       const noRoom = await api('POST', '/api/rooms', { platform: 'bilibili', roomId: '99999999999', mode: 'real' });
       assert.strictEqual(noRoom.status, 201);
-      await sleep(1200);
-      s = await api('GET', '/api/state');
-      room = s.data.rooms.find((r) => r.key === 'bilibili:99999999999');
-      assert.strictEqual(room.status, 'error');
+      // 该房间号需要真实请求 B 站接口（网络慢时可能超过 1 秒），轮询等待进入 error 状态
+      for (let i = 0; i < 40; i++) {
+        await sleep(500);
+        s = await api('GET', '/api/state');
+        room = s.data.rooms.find((r) => r.key === 'bilibili:99999999999');
+        if (room && room.status === 'error') break;
+      }
+      assert.strictEqual(room && room.status, 'error');
       assert.ok(room.error && (room.error.includes('房间') || room.error.includes('风控') || room.error.includes('Cookie')), room.error);
       await api('DELETE', `/api/rooms/${encodeURIComponent('bilibili:99999999999')}`);
 
