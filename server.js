@@ -1,0 +1,249 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+const { WsServer } = require('./src/ws/ws-server');
+const { Store } = require('./src/core/store');
+const { Hub } = require('./src/core/hub');
+const { serveStatic } = require('./src/static');
+const { PLATFORMS, MODES } = require('./src/core/platforms');
+
+const PORT = Number(process.env.PORT || 8787);
+const HOST = process.env.HOST || '127.0.0.1';
+const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const DATA_DIR = process.env.DANMAKU_DATA_DIR || path.join(ROOT, 'data');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+const MAX_BODY = 1024 * 1024;
+
+const store = new Store({ max: 4000 });
+const ws = new WsServer();
+let hub;
+
+function log(level, msg) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  console.log(`[${t}] [${level}] ${msg}`);
+}
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        const e = new Error('请求体过大');
+        e.status = 413;
+        reject(e);
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve(text ? JSON.parse(text) : {});
+      } catch (_) {
+        const e = new Error('JSON 解析失败');
+        e.status = 400;
+        reject(e);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function seedDemoRooms() {
+  const seeds = [
+    { platform: 'bilibili', roomId: '9001001', label: '深夜游戏电台', mode: 'demo' },
+    { platform: 'douyin', roomId: '8848001', label: '好物分享直播间', mode: 'demo' },
+    { platform: 'kuaishou', roomId: '520520', label: '老铁手作工坊', mode: 'demo' },
+    { platform: 'xiaohongshu', roomId: 'xhs-7721', label: '周末穿搭笔记', mode: 'demo' },
+  ];
+  for (const s of seeds) {
+    try {
+      const room = hub.addRoom(s);
+      room.autoConnect = true;
+    } catch (_) { /* 忽略重复 */ }
+  }
+  hub.saveConfig();
+  setTimeout(() => {
+    for (const room of hub.rooms.values()) {
+      if (room.autoConnect && room.status === 'idle') room.connect({ silent: true }).catch(() => {});
+    }
+  }, 400);
+}
+
+async function handleApi(req, res, url) {
+  const { pathname } = url;
+  const method = req.method || 'GET';
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    });
+    res.end();
+    return;
+  }
+
+  try {
+    if (pathname === '/api/health' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, uptime: process.uptime(), rooms: hub.rooms.size, version: '1.0.0' });
+    }
+
+    if (pathname === '/api/platforms' && method === 'GET') {
+      return sendJson(res, 200, {
+        platforms: Object.values(PLATFORMS).map((p) => ({ ...p, modeInfo: p.modes.map((m) => MODES[m]) })),
+        modes: MODES,
+      });
+    }
+
+    if (pathname === '/api/settings' && method === 'GET') {
+      return sendJson(res, 200, hub.getSettings());
+    }
+
+    if (pathname === '/api/settings' && (method === 'PUT' || method === 'PATCH')) {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, hub.updateSettings(body));
+    }
+
+    if (pathname === '/api/state' && method === 'GET') {
+      return sendJson(res, 200, hub.snapshot());
+    }
+
+    if (pathname === '/api/events' && method === 'GET') {
+      const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get('limit') || 200)));
+      return sendJson(res, 200, { events: store.recent(limit), stats: store.stats() });
+    }
+
+    if (pathname === '/api/rooms' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const room = hub.addRoom(body);
+      await hub.connectRoom(room.key);
+      return sendJson(res, 201, { room: room.toJSON() });
+    }
+
+    const roomMatch = pathname.match(/^\/api\/rooms\/([^/]+)(?:\/(connect|disconnect))?$/);
+    if (roomMatch) {
+      const key = decodeURIComponent(roomMatch[1]);
+      const action = roomMatch[2];
+      if (action === 'connect' && method === 'POST') {
+        const room = await hub.connectRoom(key);
+        return sendJson(res, 200, { room: room.toJSON() });
+      }
+      if (action === 'disconnect' && method === 'POST') {
+        const room = await hub.disconnectRoom(key);
+        return sendJson(res, 200, { room: room.toJSON() });
+      }
+      if (!action && method === 'DELETE') {
+        hub.removeRoom(key);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (!action && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const room = hub.updateRoom(key, body);
+        return sendJson(res, 200, { room: room.toJSON() });
+      }
+    }
+
+    if (pathname === '/api/ingest' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = hub.ingest(body);
+      return sendJson(res, 202, result);
+    }
+
+    if (pathname === '/api/events/clear' && method === 'POST') {
+      store.events = [];
+      hub.broadcast({ type: 'cleared' });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    return sendJson(res, 404, { error: '接口不存在' });
+  } catch (err) {
+    const status = err.status || 500;
+    if (status >= 500) log('error', err.stack || err.message);
+    return sendJson(res, status, { error: err.message || '服务器内部错误' });
+  }
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname.startsWith('/api/')) {
+    handleApi(req, res, url);
+    return;
+  }
+  serveStatic(req, res, PUBLIC_DIR, url.pathname);
+});
+
+ws.onOpen = (client) => {
+  if (!hub) return;
+  client.sendJson({ type: 'snapshot', state: hub.snapshot() });
+};
+ws.onMessage = (client, msg) => {
+  if (msg.type === 'ping') client.sendJson({ type: 'pong', t: Date.now() });
+};
+
+hub = new Hub({
+  store,
+  broadcast: (msg) => ws.broadcast(msg),
+  dataDir: DATA_DIR,
+  log,
+});
+
+server.on('upgrade', (req, socket) => {
+  const url = new URL(req.url, 'http://localhost');
+  if (url.pathname !== '/ws') {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  ws.handleUpgrade(req, socket);
+});
+
+server.listen(PORT, HOST, () => {
+  log('info', '====================================================');
+  log('info', `  弹幕聚合台已启动  http://${HOST}:${PORT}`);
+  log('info', `  OBS 浮层地址      http://${HOST}:${PORT}/overlay`);
+  log('info', '====================================================');
+  if (process.env.DANMAKU_NO_SEED === '1') return;
+  if (!fs.existsSync(CONFIG_FILE)) {
+    log('info', '首次启动，写入一组演示房间（模拟弹幕）');
+    seedDemoRooms();
+  } else {
+    const n = hub.restoreConnections();
+    if (n) log('info', `自动恢复 ${n} 个房间连接`);
+  }
+});
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('info', `收到 ${signal}，正在保存配置并退出…`);
+  ws.close();
+  try { await hub.shutdown(); } catch (_) { /* noop */ }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 800).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('uncaughtException', (err) => log('error', `uncaughtException: ${err.stack || err.message}`));
+process.on('unhandledRejection', (err) => log('error', `unhandledRejection: ${err && err.stack ? err.stack : err}`));

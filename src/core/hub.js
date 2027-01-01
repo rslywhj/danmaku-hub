@@ -1,0 +1,348 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { Room, normalizeEvent } = require('./room');
+const { createConnector } = require('../connectors');
+const { PLATFORMS, MODES, EVENT_TYPES } = require('./platforms');
+const {
+  OVERLAY_DEFAULTS, OVERLAY_THEMES, OVERLAY_TYPE_OPTIONS, OVERLAY_EXTRA_OPTIONS,
+  normalizeOverlay, normalizeAliases,
+} = require('./overlay');
+
+const INGEST_TYPES = new Set(['danmaku', 'gift', 'like', 'enter', 'follow', 'share', 'superchat']);
+const DEFAULT_CONFIG = {
+  version: 1,
+  ingestToken: '',
+  rooms: [],
+  overlay: { ...OVERLAY_DEFAULTS },
+  platformAliases: {},
+};
+
+class Hub {
+  constructor({ store, broadcast, dataDir, log }) {
+    this.store = store;
+    this.broadcast = typeof broadcast === 'function' ? broadcast : () => {};
+    this.dataDir = dataDir || path.join(__dirname, '..', '..', 'data');
+    this.configPath = path.join(this.dataDir, 'config.json');
+    this.rooms = new Map();
+    this.config = { ...DEFAULT_CONFIG, overlay: { ...OVERLAY_DEFAULTS, extras: { ...OVERLAY_DEFAULTS.extras } }, platformAliases: {} };
+    this.saveTimer = null;
+    this.statsTimer = null;
+    this.statsDirty = false;
+    this.sysSeq = 0;
+    this.log = log || ((level, msg) => console.log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] [${level}] ${msg}`));
+    this.connectorContext = { log: this.log };
+    this.startedAt = Date.now();
+    this._loadConfig();
+  }
+
+  /* ---------------- 配置持久化 ---------------- */
+
+  _loadConfig() {
+    try {
+      if (fs.existsSync(this.configPath)) {
+        const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf8'));
+        this.config = { ...DEFAULT_CONFIG, ...raw };
+        if (typeof this.config.ingestToken !== 'string') this.config.ingestToken = '';
+        if (!Array.isArray(this.config.rooms)) this.config.rooms = [];
+        this.config.overlay = normalizeOverlay(this.config.overlay, OVERLAY_DEFAULTS);
+        this.config.platformAliases = normalizeAliases(this.config.platformAliases);
+      }
+    } catch (err) {
+      this.log('warn', `读取配置失败，使用空配置：${err.message}`);
+      this.config = { ...DEFAULT_CONFIG, rooms: [], overlay: { ...OVERLAY_DEFAULTS, extras: { ...OVERLAY_DEFAULTS.extras } }, platformAliases: {} };
+    }
+    for (const data of this.config.rooms) {
+      if (!data || !PLATFORMS[data.platform] || !data.roomId) continue;
+      const room = new Room(data, this);
+      room.autoConnect = Boolean(data.autoConnect);
+      this.rooms.set(room.key, room);
+    }
+  }
+
+  saveConfig() {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const payload = {
+        version: 1,
+        ingestToken: this.config.ingestToken || '',
+        overlay: this.config.overlay,
+        platformAliases: this.config.platformAliases,
+        rooms: Array.from(this.rooms.values()).map((r) => ({
+          platform: r.platform,
+          roomId: r.roomId,
+          label: r.label,
+          mode: r.mode,
+          options: r.options,
+          autoConnect: r.autoConnect,
+        })),
+      };
+      fs.writeFileSync(this.configPath, JSON.stringify(payload, null, 2), 'utf8');
+    } catch (err) {
+      this.log('warn', `保存配置失败：${err.message}`);
+    }
+  }
+
+  saveConfigDebounced() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => this.saveConfig(), 250);
+  }
+
+  /** 启动时自动恢复上次处于连接状态的房间 */
+  restoreConnections() {
+    const targets = Array.from(this.rooms.values()).filter((r) => r.autoConnect);
+    targets.forEach((room, i) => {
+      setTimeout(() => { room.connect({ silent: true }).catch(() => {}); }, 200 + i * 350);
+    });
+    return targets.length;
+  }
+
+  createConnector(room) {
+    return createConnector(room);
+  }
+
+  /* ---------------- 全局设置（浮层样式 / 平台别名） ---------------- */
+
+  getSettings() {
+    return {
+      overlay: {
+        ...this.config.overlay,
+        types: [...this.config.overlay.types],
+        platforms: [...this.config.overlay.platforms],
+        extras: { ...this.config.overlay.extras },
+      },
+      platformAliases: { ...this.config.platformAliases },
+      overlayDefaults: { ...OVERLAY_DEFAULTS, extras: { ...OVERLAY_DEFAULTS.extras } },
+      overlayThemes: OVERLAY_THEMES,
+      overlayTypes: OVERLAY_TYPE_OPTIONS,
+      overlayExtras: OVERLAY_EXTRA_OPTIONS,
+    };
+  }
+
+  /**
+   * 更新全局设置。overlay 只覆盖传入字段（缺省沿用当前值）；
+   * platformAliases 为整体替换（传 {} 即清空全部别名）。
+   */
+  updateSettings(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw this._err(400, '参数格式不正确');
+    if (patch.overlay !== undefined) {
+      if (!patch.overlay || typeof patch.overlay !== 'object' || Array.isArray(patch.overlay)) {
+        throw this._err(400, 'overlay 配置格式不正确');
+      }
+      this.config.overlay = normalizeOverlay(patch.overlay, this.config.overlay);
+    }
+    if (patch.platformAliases !== undefined) {
+      if (!patch.platformAliases || typeof patch.platformAliases !== 'object' || Array.isArray(patch.platformAliases)) {
+        throw this._err(400, 'platformAliases 配置格式不正确');
+      }
+      this.config.platformAliases = normalizeAliases(patch.platformAliases);
+    }
+    this.saveConfig();
+    const settings = this.getSettings();
+    this.log('info', '已更新全局设置（浮层样式 / 平台别名）');
+    this.broadcast({ type: 'settings', settings });
+    return settings;
+  }
+
+  /* ---------------- 房间管理 ---------------- */
+
+  keyOf(platform, roomId) {
+    return `${platform}:${roomId}`;
+  }
+
+  listRooms() {
+    return Array.from(this.rooms.values()).map((r) => r.toJSON());
+  }
+
+  getRoom(key) {
+    return this.rooms.get(key) || null;
+  }
+
+  addRoom(input = {}) {
+    const platform = String(input.platform || '').trim();
+    const roomId = String(input.roomId ?? '').trim();
+    const label = String(input.label || '').trim().slice(0, 30);
+    const mode = String(input.mode || '').trim();
+    const options = input.options && typeof input.options === 'object' ? input.options : {};
+
+    if (!PLATFORMS[platform]) throw this._err(400, '不支持的平台');
+    if (!roomId) throw this._err(400, '请填写房间号 / 房间标识');
+    if (roomId.length > 64) throw this._err(400, '房间号过长');
+    if (!PLATFORMS[platform].modes.includes(mode)) throw this._err(400, `${PLATFORMS[platform].name} 不支持该接入方式`);
+
+    const key = this.keyOf(platform, roomId);
+    if (this.rooms.has(key)) throw this._err(409, '该平台房间已存在');
+
+    const cleanOptions = {};
+    if (platform === 'bilibili' && typeof options.cookie === 'string' && options.cookie.trim()) {
+      cleanOptions.cookie = options.cookie.trim().slice(0, 4000);
+    }
+    if (typeof options.token === 'string' && options.token.trim()) {
+      cleanOptions.token = options.token.trim().slice(0, 128);
+    }
+
+    const room = new Room({ platform, roomId, label, mode, options: cleanOptions }, this);
+    this.rooms.set(key, room);
+    this.saveConfigDebounced();
+    this.log('info', `新增房间 ${key}（${MODES[mode]?.name || mode}）`);
+    return room;
+  }
+
+  removeRoom(key) {
+    const room = this.rooms.get(key);
+    if (!room) throw this._err(404, '房间不存在');
+    room.disconnect({ silent: true, persist: false }).catch(() => {});
+    this.rooms.delete(key);
+    this.store.resetRoom(key);
+    clearTimeout(this.saveTimer);
+    this.saveConfig();
+    this.broadcast({ type: 'roomRemoved', key });
+    this.scheduleStats();
+  }
+
+  async connectRoom(key) {
+    const room = this.rooms.get(key);
+    if (!room) throw this._err(404, '房间不存在');
+    if (room.status === 'live' || room.status === 'connecting') return room;
+    // 不阻塞 HTTP 响应
+    room.connect().catch(() => {});
+    return room;
+  }
+
+  async disconnectRoom(key) {
+    const room = this.rooms.get(key);
+    if (!room) throw this._err(404, '房间不存在');
+    await room.disconnect();
+    return room;
+  }
+
+  updateRoom(key, patch = {}) {
+    const room = this.rooms.get(key);
+    if (!room) throw this._err(404, '房间不存在');
+    if (typeof patch.label === 'string') room.label = patch.label.trim().slice(0, 30);
+    this.saveConfigDebounced();
+    this.broadcastRoom(room);
+    return room;
+  }
+
+  _err(status, message) {
+    const e = new Error(message);
+    e.status = status;
+    return e;
+  }
+
+  /* ---------------- 事件处理 ---------------- */
+
+  handleConnectorEvent(room, raw) {
+    if (!raw || typeof raw !== 'object') return;
+    if (this.rooms.get(room.key) !== room) return;
+    const ev = normalizeEvent(room, raw);
+    if (!INGEST_TYPES.has(ev.type)) ev.type = 'danmaku';
+    ev.ts = Date.now();
+    if (!this.store.push(ev)) return;
+    this.broadcast({ type: 'event', event: ev });
+    this.scheduleStats();
+  }
+
+  pushSystemEvent(room, content) {
+    if (!room || this.rooms.get(room.key) !== room) return;
+    // 系统提示只做实时展示，不进入统计与回放缓冲，避免污染事件总量、速率与礼物数据
+    const ev = {
+      id: `sys-${++this.sysSeq}`,
+      platform: room.platform,
+      roomId: room.roomId,
+      roomKey: room.key,
+      roomLabel: room.label || PLATFORMS[room.platform]?.name || room.platform,
+      type: 'system',
+      user: { id: '', name: '聚合台', avatar: '', level: 0, medal: null, guard: null, member: '' },
+      content: String(content).slice(0, 200),
+      gift: null,
+      count: null,
+      ts: Date.now(),
+    };
+    this.broadcast({ type: 'event', event: ev });
+  }
+
+  /** 外部采集器推送入口 */
+  ingest(payload = {}) {
+    const platform = String(payload.platform || '').trim();
+    const roomId = String(payload.roomId ?? '').trim();
+    if (!PLATFORMS[platform]) throw this._err(400, 'platform 不合法');
+    if (!roomId) throw this._err(400, '缺少 roomId');
+
+    const token = String(payload.token || '');
+    const globalToken = this.config.ingestToken || '';
+    const key = this.keyOf(platform, roomId);
+    let room = this.rooms.get(key);
+
+    if (!room) {
+      if (payload.autoCreate && !globalToken) {
+        room = this.addRoom({ platform, roomId, label: payload.label || '', mode: 'bridge' });
+      } else {
+        throw this._err(404, globalToken ? '房间不存在或未授权' : '房间不存在（可先创建房间或传 autoCreate: true）');
+      }
+    } else if (room.mode !== 'bridge') {
+      throw this._err(409, '目标房间不是外部推流模式，无法写入');
+    }
+
+    const requiredToken = room.options?.token || globalToken;
+    if (requiredToken && token !== requiredToken) throw this._err(401, '推流令牌无效');
+
+    const events = Array.isArray(payload.events) ? payload.events : (payload.event ? [payload.event] : []);
+    if (!events.length) throw this._err(400, '缺少 events');
+    if (events.length > 200) throw this._err(413, '单次最多推送 200 条事件');
+
+    let accepted = 0;
+    let skipped = 0;
+    for (const raw of events) {
+      if (!raw || typeof raw !== 'object') { skipped++; continue; }
+      const before = this.store.totals.total;
+      this.handleConnectorEvent(room, raw);
+      if (this.store.totals.total > before) accepted++; else skipped++;
+    }
+    return { accepted, skipped, room: room.toJSON() };
+  }
+
+  /* ---------------- 广播 ---------------- */
+
+  broadcastRoom(room) {
+    if (!room) return;
+    this.broadcast({ type: 'room', room: room.toJSON() });
+  }
+
+  scheduleStats() {
+    this.statsDirty = true;
+    if (this.statsTimer) return;
+    this.statsTimer = setTimeout(() => {
+      this.statsTimer = null;
+      if (!this.statsDirty) return;
+      this.statsDirty = false;
+      this.broadcast({ type: 'stats', stats: this.store.stats() });
+    }, 700);
+  }
+
+  snapshot() {
+    return {
+      now: Date.now(),
+      startedAt: this.startedAt,
+      rooms: this.listRooms(),
+      events: this.store.recent(160),
+      stats: this.store.stats(),
+      platforms: Object.values(PLATFORMS),
+      modes: MODES,
+      settings: this.getSettings(),
+    };
+  }
+
+  /* ---------------- 生命周期 ---------------- */
+
+  async shutdown() {
+    clearTimeout(this.saveTimer);
+    clearTimeout(this.statsTimer);
+    await Promise.all(Array.from(this.rooms.values()).map((r) => r.disconnect({ silent: true, persist: false }).catch(() => {})));
+    this.saveConfig();
+  }
+}
+
+module.exports = { Hub, EVENT_TYPES };
