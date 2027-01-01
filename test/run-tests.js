@@ -1194,7 +1194,11 @@ async function main() {
       platformName: 'win32',
     });
     assert.strictEqual(cands[0], 'E:/livehime/livehime.exe');
-    assert.ok(cands.some((p) => p.replace(/\\/g, '/').endsWith('Program Files/bililive/livehime/livehime.exe')));
+    assert.ok(cands.some((p) => p.replace(/\\/g, '/').endsWith('AppData/Local/bililive/livehime/livehime.exe')));
+    if (process.platform === 'win32') {
+      // Program Files 候选来自枚举本机存在的盘符，只在 Windows 上断言
+      assert.ok(cands.some((p) => p.replace(/\\/g, '/').endsWith('Program Files/bililive/livehime/livehime.exe')));
+    }
     // 版本子目录中查找（直播姬新版布局）
     const found = appBridge.findAppExe('bilibili', {
       env: { DANMAKU_LIVEHIME_EXE: 'X:/none/livehime.exe' },
