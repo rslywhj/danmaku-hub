@@ -11,6 +11,8 @@ const { serveStatic } = require('./src/static');
 const { PLATFORMS, MODES } = require('./src/core/platforms');
 const { AccountStore } = require('./src/core/accounts');
 const { BrowserLoginManager } = require('./src/core/browser-login');
+const { APP_PRESETS, extractAppCookies } = require('./src/core/app-bridge');
+const { fetchKuaishouMe } = require('./src/core/browser-login');
 const biliAuth = require('./src/core/bilibili-auth');
 
 const PORT = Number(process.env.PORT || 8787);
@@ -108,6 +110,52 @@ function seedDemoRooms() {
   }, 400);
 }
 
+/**
+ * 从本机直播 APP（哔哩哔哩直播姬 / 抖音直播伴侣 / 快手直播伴侣）提取登录态并保存。
+ * 会复用已运行的 APP 调试端口；未运行时自动带 `--remote-debugging-port` 拉起（不会关闭 APP）。
+ */
+async function importAccountFromApp(platform) {
+  const preset = APP_PRESETS[platform];
+  if (!preset) {
+    const e = new Error('该平台暂不支持从 APP 导入登录态');
+    e.status = 400;
+    throw e;
+  }
+  const extracted = await extractAppCookies(platform, {
+    log: (level, msg) => log(level, msg),
+  });
+  if (platform === 'bilibili') {
+    const profile = await biliAuth.fetchNav(extracted.cookie);
+    if (!profile) {
+      const e = new Error(`${preset.appName}的 B 站登录态已失效：请在${preset.short}中重新登录后再点「从直播姬导入」`);
+      e.status = 400;
+      throw e;
+    }
+    const account = accounts.setFromApp('bilibili', { cookie: extracted.cookie, profile });
+    log('info', `已从${preset.appName}导入登录态：${profile.uname || profile.uid}`);
+    return { account, app: { name: preset.appName, launched: extracted.launched } };
+  }
+  if (platform === 'douyin') {
+    const account = accounts.setFromApp('douyin', { cookie: extracted.cookie, profile: null });
+    log('info', `已从${preset.appName}导入登录态`);
+    return { account, app: { name: preset.appName, launched: extracted.launched } };
+  }
+  if (platform === 'kuaishou') {
+    const profile = await fetchKuaishouMe(extracted.cookie);
+    if (!profile) {
+      const e = new Error(`${preset.appName}的登录态无效或已过期：请在${preset.short}中重新登录后重试`);
+      e.status = 400;
+      throw e;
+    }
+    const account = accounts.setFromApp('kuaishou', { cookie: extracted.cookie, profile });
+    log('info', `已从${preset.appName}导入登录态：${profile.uname || profile.uid}`);
+    return { account, app: { name: preset.appName, launched: extracted.launched } };
+  }
+  const e = new Error('该平台暂不支持从 APP 导入登录态');
+  e.status = 400;
+  throw e;
+}
+
 async function handleApi(req, res, url) {
   const { pathname } = url;
   const method = req.method || 'GET';
@@ -153,7 +201,7 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { accounts: accounts.listSafe(), browserLogin: browserLogin.statuses() });
     }
 
-    const accountMatch = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/(qrcode|cookie|refresh|browser-login))?$/);
+    const accountMatch = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/(qrcode|cookie|refresh|browser-login|app-import))?$/);
     if (accountMatch) {
       const platform = decodeURIComponent(accountMatch[1]);
       const action = accountMatch[2];
@@ -177,6 +225,10 @@ async function handleApi(req, res, url) {
       if (action === 'browser-login' && method === 'DELETE') {
         const state = await browserLogin.cancel(platform);
         return sendJson(res, 200, { state });
+      }
+      if (action === 'app-import' && method === 'POST') {
+        const result = await importAccountFromApp(platform);
+        return sendJson(res, 200, result);
       }
       if (action === 'qrcode' && method === 'POST') {
         if (platform !== 'bilibili') return sendJson(res, 400, { error: '该平台暂不支持扫码登录' });

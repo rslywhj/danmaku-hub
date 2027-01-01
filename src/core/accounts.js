@@ -66,7 +66,7 @@ class AccountStore extends EventEmitter {
           platform,
           cookie: rec.cookie,
           refreshToken: typeof rec.refreshToken === 'string' ? rec.refreshToken : '',
-          source: ['qr', 'browser', 'manual'].includes(rec.source) ? rec.source : 'manual',
+          source: ['qr', 'browser', 'app', 'manual'].includes(rec.source) ? rec.source : 'manual',
           status: typeof rec.status === 'string' ? rec.status : 'unknown',
           uid: String(rec.uid || ''),
           uname: String(rec.uname || ''),
@@ -200,8 +200,8 @@ class AccountStore extends EventEmitter {
     return this.getSafe(platform);
   }
 
-  /** 浏览器登录（原平台登录页扫码后自动提取 Cookie）成功后保存 */
-  setFromBrowser(platform, result) {
+  /** 浏览器登录（原平台登录页扫码后自动提取 Cookie）或本机 APP 导入登录态成功后保存 */
+  setFromBrowser(platform, result, source = 'browser') {
     if (!SUPPORTED.includes(platform)) throw httpError(400, '该平台不支持保存登录态');
     if (!result || !result.cookie) throw httpError(400, '登录结果缺少 Cookie');
     const prev = this.accounts[platform];
@@ -211,7 +211,7 @@ class AccountStore extends EventEmitter {
       platform,
       cookie: String(result.cookie).slice(0, 4000),
       refreshToken: platform === 'bilibili' && prev ? prev.refreshToken : '',
-      source: 'browser',
+      source: source === 'app' ? 'app' : 'browser',
       status: 'valid',
       uid: String(profile.uid || (prev ? prev.uid : '') || ''),
       uname: String(profile.uname || (prev ? prev.uname : '') || ''),
@@ -222,6 +222,11 @@ class AccountStore extends EventEmitter {
     this._save();
     this._emit(platform, prev ? 'refreshed' : 'added');
     return this.getSafe(platform);
+  }
+
+  /** 从本机直播 APP（如哔哩哔哩直播姬）导入登录态 */
+  setFromApp(platform, result) {
+    return this.setFromBrowser(platform, result, 'app');
   }
 
   remove(platform) {

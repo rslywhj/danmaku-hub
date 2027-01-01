@@ -549,6 +549,16 @@ svg { display: block; }
   font-size: 11.5px; color: var(--muted); line-height: 1.65;
 }
 .bridge-hint b { color: #7dd3fc; font-weight: 600; }
+.bridge-hint code {
+  padding: 1px 5px; border-radius: 5px; font-family: var(--mono); font-size: 10.5px;
+  background: rgba(3, 8, 16, 0.55); border: 1px solid var(--line); color: #bae6fd;
+}
+.app-port-input {
+  width: 96px; margin-left: 4px; padding: 3px 7px; border-radius: 7px;
+  border: 1px solid var(--line); background: rgba(3, 8, 16, 0.55); color: var(--text);
+  font-family: var(--mono); font-size: 11px; outline: none;
+}
+.app-port-input:focus { border-color: rgba(125, 211, 252, 0.55); }
 .bridge-hint pre {
   margin-top: 6px; padding: 9px 10px; border-radius: 8px;
   background: rgba(3, 8, 16, 0.55); border: 1px solid var(--line);

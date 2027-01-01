@@ -17,8 +17,8 @@ const PLATFORMS = {
   },
   douyin: {
     id: 'douyin', name: '抖音', short: '抖音', color: '#FE2C55', abbr: '抖',
-    modes: ['real', 'demo', 'bridge'],
-    roomHint: '抖音直播间号：live.douyin.com/ 后面的数字',
+    modes: ['real', 'app', 'demo', 'bridge'],
+    roomHint: '抖音直播间号：live.douyin.com/ 后面的数字（APP 旁听模式可填任意标识）',
     cookieTip: {
       label: '手动粘贴 Cookie',
       tag: '可选',
@@ -28,8 +28,8 @@ const PLATFORMS = {
   },
   kuaishou: {
     id: 'kuaishou', name: '快手', short: '快手', color: '#FF7A1A', abbr: '快',
-    modes: ['real', 'demo', 'bridge'],
-    roomHint: '快手号（live.kuaishou.com/u/ 后面的部分，如 3x7cff8hm8b9uwi）',
+    modes: ['real', 'app', 'demo', 'bridge'],
+    roomHint: '快手号（live.kuaishou.com/u/ 后面的部分，如 3x7cff8hm8b9uwi）；APP 旁听模式可填任意标识',
     cookieTip: {
       label: '手动粘贴 Cookie',
       tag: '可选',
@@ -78,6 +78,7 @@ const PLATFORMS = {
 
 const MODES = {
   real: { id: 'real', name: '真实连接', desc: '直接连接平台弹幕服务器' },
+  app: { id: 'app', name: 'APP 旁听', desc: '从本机直播伴侣等 APP 的调试端口旁听弹幕（实验性）' },
   demo: { id: 'demo', name: '模拟弹幕', desc: '本地生成模拟事件，用于演示与联调' },
   bridge: { id: 'bridge', name: '外部推流', desc: '由外部采集器通过 HTTP 推送事件' },
 };

@@ -72,7 +72,7 @@
     accounts: {},
     qr: { key: '', timer: null, polling: false },
     browserLogin: { platform: '', timer: null, polling: false, starting: false },
-    modal: { platform: 'bilibili', mode: 'demo', submitting: false },
+    modal: { platform: 'bilibili', mode: 'demo', appPort: '', submitting: false },
     settings: {
       overlay: { ...FALLBACK_OVERLAY, types: [...FALLBACK_OVERLAY.types], platforms: [], extras: { ...FALLBACK_OVERLAY.extras } },
       platformAliases: {},
@@ -838,6 +838,7 @@
   function openModal() {
     state.modal.platform = 'bilibili';
     state.modal.mode = 'demo';
+    state.modal.appPort = '';
     state.modal.submitting = false;
     els.inputRoomId.value = '';
     els.inputLabel.value = '';
@@ -886,7 +887,9 @@
     const { platform, mode } = state.modal;
     stopQr();
     stopBrowserLogin(true);
-    els.inputRoomId.placeholder = pf.roomHint || '请输入房间号';
+    els.inputRoomId.placeholder = mode === 'app'
+      ? '直播间号或任意标识（旁听 APP 当前所在直播间）'
+      : (pf.roomHint || '请输入房间号');
     const showCookie = !!(mode === 'real' && pf.cookieTip);
     els.cookieField.classList.toggle('hidden', !showCookie);
     if (showCookie) {
@@ -900,6 +903,15 @@
     renderAccountBox();
     const showBridge = mode === 'bridge';
     els.bridgeHint.classList.toggle('hidden', !showBridge);
+    const showApp = mode === 'app';
+    els.appHint.classList.toggle('hidden', !showApp);
+    if (showApp) {
+      const info = APP_HINTS[platform] || APP_HINTS.default;
+      els.appHint.innerHTML = `<b>APP 旁听（实验性）</b>：不直连平台服务器，而是连接本机 <b>${esc(info.appName)}</b> 的远程调试端口，旁听它自己收到的弹幕（复用 APP 登录态与签名，不经过平台风控）。<br>
+        · 若 ${esc(info.appName)} 未运行，本工具会自动带 <code>--remote-debugging-port=${info.port}</code> 将其拉起；<b>若它已在运行</b>，请先完全退出后再重试（单实例锁会吞掉调试参数）。<br>
+        · 只能旁听该 APP 当前所在直播间；上方房间号/标识可随意填写（如直播间号或主播名）。调试端口只监听 127.0.0.1。<br>
+        · 调试端口（可选，留空用默认）：<input id="inputAppPort" class="app-port-input" type="number" min="1024" max="65535" value="${esc(state.modal.appPort || '')}" placeholder="${info.port}">`;
+    }
     if (showBridge) {
       const roomId = els.inputRoomId.value.trim() || '房间标识';
       els.bridgeHint.innerHTML = `<b>外部推流接入</b>：房间保持在线后，由采集器向聚合台推送标准事件（支持批量 events）：
@@ -922,10 +934,20 @@ Content-Type: application/json
   /* ---------------- 平台登录态（扫码登录 / 浏览器登录 / 自动续期） ---------------- */
 
   const BROWSER_LOGIN_PLATFORMS = ['bilibili', 'douyin', 'kuaishou', 'xiaohongshu', 'weixin'];
+  const APP_HINTS = {
+    douyin: { appName: '抖音直播伴侣', port: 9334 },
+    kuaishou: { appName: '快手直播伴侣', port: 9335 },
+    default: { appName: '直播 APP', port: 9334 },
+  };
+  const APP_IMPORT_PLATFORMS = {
+    bilibili: '从直播姬导入',
+    douyin: '从直播伴侣导入',
+    kuaishou: '从快手伴侣导入',
+  };
   const ACCOUNT_HINTS = {
-    bilibili: '扫码登录支持到期前自动续期；也可点「浏览器登录」打开 B 站登录页扫码，自动提取 Cookie 并保存到本机。',
-    douyin: '无需登录也能连接：连接时自动获取 ttwid 并在每次重连时更换；登录后可提升握手通过率，保存后各房间自动复用。',
-    kuaishou: '不登录也能连接（匿名实时评论流：弹幕 + 在线人数）；登录后走 WebSocket 通道，额外获得点赞、礼物与分享事件。',
+    bilibili: '扫码登录支持到期前自动续期；也可点「浏览器登录」打开 B 站登录页扫码，或点「从直播姬导入」直接读取本机直播姬的登录态（需直播姬已登录）。',
+    douyin: '无需登录也能连接：连接时自动获取 ttwid 并在每次重连时更换；也可点「从直播伴侣导入」或「浏览器登录」保存登录态，或直接选 APP 旁听模式。',
+    kuaishou: '不登录也能连接（匿名实时评论流：弹幕 + 在线人数）；登录后走 WebSocket 通道，额外获得点赞、礼物与分享事件，可点「从快手伴侣导入」读取直播伴侣登录态。',
     xiaohongshu: '游客模式即可收听；若提示「当前网络存在风险」或想提升稳定性，请登录小红书账号后连接。',
     weixin: '真实连接需先在浏览器登录「视频号助手」并正在开播：点「浏览器登录」用微信扫码，连接时复用该登录态在后台旁听直播消息（实验性）。',
   };
@@ -935,6 +957,7 @@ Content-Type: application/json
     if (acc.status === 'expired') return '登录态已过期，请重新登录';
     if (acc.status === 'saved') return 'Cookie 已保存';
     if (acc.refreshable) return '已登录 · 已启用自动续期';
+    if (acc.source === 'app') return '已登录 · 从本机 APP 导入（不会自动续期）';
     if (acc.source === 'browser') return '已登录 · 浏览器登录';
     if (acc.source === 'qr') return '已登录 · 扫码登录';
     return '已登录 · 手动粘贴（到期后需重新登录）';
@@ -992,6 +1015,7 @@ Content-Type: application/json
         actions.push(`<button type="button" class="btn small ghost" data-acc="refresh" ${dis}>${label}</button>`);
       }
       if (canBrowser) actions.push('<button type="button" class="btn small ghost" data-acc="browserLogin">重新登录</button>');
+      if (APP_IMPORT_PLATFORMS[platform]) actions.push(`<button type="button" class="btn small ghost" data-acc="appImport">${esc(APP_IMPORT_PLATFORMS[platform])}</button>`);
       actions.push('<button type="button" class="btn small ghost" data-acc="logout">退出登录</button>');
       html = `<div class="acc-main">
           ${avatar}
@@ -1012,6 +1036,9 @@ Content-Type: application/json
       if (canQr) actions.push('<button type="button" class="btn small primary" data-acc="login">扫码登录</button>');
       if (canBrowser) {
         actions.push(`<button type="button" class="btn small ${canQr ? 'ghost' : 'primary'}" data-acc="browserLogin">浏览器登录</button>`);
+      }
+      if (APP_IMPORT_PLATFORMS[platform]) {
+        actions.push(`<button type="button" class="btn small ${!canQr && !canBrowser ? 'primary' : 'ghost'}" data-acc="appImport">${esc(APP_IMPORT_PLATFORMS[platform])}</button>`);
       }
       html = `<div class="acc-main">
           <div class="acc-text">
@@ -1215,11 +1242,43 @@ Content-Type: application/json
     }
   }
 
+  async function importAccountFromApp(platform, label) {
+    const pf = state.platforms.get(platform) || { name: platform, short: platform };
+    const info = APP_HINTS[platform] || APP_HINTS.default;
+    const box = els.accountBox;
+    if (box) {
+      box.innerHTML = `<div class="acc-main">
+          <div class="acc-text">
+            <b>${esc(label)}…</b>
+            <span class="acc-sub">正在连接本机 ${esc(info.appName)} 的调试端口并读取登录态（APP 未运行时会自动启动，最多等待约 25 秒）</span>
+          </div>
+        </div>`;
+      box.classList.remove('hidden');
+    }
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(platform)}/app-import`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (data.account) state.accounts[platform] = data.account;
+      if (state.modal.platform === platform) renderAccountBox();
+      const appName = data.app && data.app.name ? data.app.name : info.appName;
+      const uname = data.account && data.account.uname ? `：${data.account.uname}` : '';
+      toast(`已从${appName}导入登录态${uname}`, 'ok');
+    } catch (err) {
+      if (state.modal.platform === platform) renderAccountBox();
+      toast(`${label}失败：${err.message}`, 'err');
+    }
+  }
+
   async function handleAccountAction(action) {
     const platform = state.modal.platform;
     const pf = state.platforms.get(platform) || { name: platform, short: platform };
     if (action === 'login') { startQrLogin(); return; }
     if (action === 'browserLogin') { startBrowserLogin(); return; }
+    if (action === 'appImport') {
+      await importAccountFromApp(platform, APP_IMPORT_PLATFORMS[platform] || '从 APP 导入');
+      return;
+    }
     if (action === 'cancelLogin') {
       stopBrowserLogin(true);
       renderAccountBox();
@@ -1282,6 +1341,16 @@ Content-Type: application/json
       return;
     }
     const payload = { platform, roomId, label, mode };
+    if (mode === 'app') {
+      if (state.modal.appPort) {
+        const port = Number(state.modal.appPort);
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+          showFormError('APP 调试端口需为 1024-65535 的整数（留空则使用默认端口）');
+          return;
+        }
+        payload.options = { appPort: port };
+      }
+    }
     if (mode === 'real') {
       const cookie = els.inputCookie.value.trim();
       if (cookie) payload.options = { cookie };
@@ -1712,6 +1781,12 @@ Content-Type: application/json
       if (state.modal.mode === 'bridge') updateModalDynamic();
       els.formError.classList.add('hidden');
     });
+    els.appHint.addEventListener('input', (e) => {
+      if (e.target && e.target.id === 'inputAppPort') {
+        state.modal.appPort = e.target.value.trim();
+        els.formError.classList.add('hidden');
+      }
+    });
     els.accountBox.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-acc]');
       if (!btn) return;
@@ -1882,6 +1957,7 @@ Content-Type: application/json
     els.qrRefresh = $('#qrRefresh');
     els.qrCancel = $('#qrCancel');
     els.bridgeHint = $('#bridgeHint');
+    els.appHint = $('#appHint');
     els.formError = $('#formError');
     els.toasts = $('#toasts');
 

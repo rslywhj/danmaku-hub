@@ -205,6 +205,13 @@ class Hub {
     if (typeof options.token === 'string' && options.token.trim()) {
       cleanOptions.token = options.token.trim().slice(0, 128);
     }
+    // APP 旁听模式：可选调试端口 / 可执行文件路径 / 是否允许自动拉起 APP
+    const appPort = Number(options.appPort);
+    if (Number.isInteger(appPort) && appPort >= 1024 && appPort <= 65535) cleanOptions.appPort = appPort;
+    if (typeof options.appExe === 'string' && options.appExe.trim()) {
+      cleanOptions.appExe = options.appExe.trim().slice(0, 500);
+    }
+    if (options.autoLaunch === false) cleanOptions.autoLaunch = false;
 
     const room = new Room({ platform, roomId, label, mode, options: cleanOptions }, this);
     this.rooms.set(key, room);

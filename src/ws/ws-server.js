@@ -50,6 +50,17 @@ class WsClient {
     this.send(JSON.stringify(obj));
   }
 
+  /** 发送二进制帧（opcode 0x2），用于测试等场景 */
+  sendBinary(data) {
+    if (this.closed || this.socket.destroyed) return;
+    const payload = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    try {
+      this.socket.write(encodeFrame(0x2, payload));
+    } catch (_) {
+      this.destroy();
+    }
+  }
+
   ping() {
     if (this.closed || this.socket.destroyed) return;
     try { this.socket.write(encodeFrame(0x9, Buffer.alloc(0))); } catch (_) { this.destroy(); }

@@ -9,6 +9,7 @@ const { DouyuConnector } = require('./douyu');
 const { XiaohongshuConnector } = require('./xiaohongshu');
 const { KuaishouConnector } = require('./kuaishou');
 const { WeixinConnector } = require('./weixin');
+const { AppConnector } = require('./app');
 const { PLATFORMS } = require('../core/platforms');
 
 /** 各平台内置的真实连接器实现 */
@@ -26,6 +27,7 @@ const REAL_CONNECTORS = {
 function createConnector(room) {
   if (room.mode === 'demo') return DemoConnector;
   if (room.mode === 'bridge') return BridgeConnector;
+  if (room.mode === 'app') return AppConnector;
   if (room.mode === 'real') {
     const Connector = REAL_CONNECTORS[room.platform];
     if (Connector) return Connector;

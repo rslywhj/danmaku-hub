@@ -31,6 +31,9 @@ const xhs = require('../src/connectors/xiaohongshu');
 const ks = require('../src/connectors/kuaishou');
 const wx = require('../src/connectors/weixin');
 const { BrowserLoginManager } = require('../src/core/browser-login');
+const appBridge = require('../src/core/app-bridge');
+const { AppConnector, decodeAppFrame } = require('../src/connectors/app');
+const http = require('http');
 
 let passed = 0;
 function ok(name) { passed++; console.log(`  ✓ ${name}`); }
@@ -66,6 +69,20 @@ function mockFetch(routes) {
     }
     throw new Error(`未预期的请求：${target}`);
   };
+}
+
+function buildDouyinPushFrame(method, content, userName = '直播伴侣观众', logId = 12345n) {
+  const user = new ProtoWriter().varintField(1, 2001n).stringField(3, userName).toBuffer();
+  let body;
+  if (method === 'WebcastGiftMessage') {
+    body = new ProtoWriter().bytesField(7, user).varintField(4, 1).varintField(5, 1).varintField(6, 2)
+      .bytesField(15, new ProtoWriter().stringField(16, '小心心').varintField(12, 10).toBuffer()).toBuffer();
+  } else {
+    body = new ProtoWriter().bytesField(2, user).stringField(3, content).toBuffer();
+  }
+  const msg = new ProtoWriter().stringField(1, method).bytesField(2, body).toBuffer();
+  const resp = new ProtoWriter().bytesField(1, msg).stringField(5, `ext-${logId}`).varintField(9, 1).toBuffer();
+  return new ProtoWriter().varintField(2, logId).bytesField(8, zlib.gzipSync(resp)).toBuffer();
 }
 
 async function main() {
@@ -240,6 +257,24 @@ async function main() {
     for (const p of ['bilibili', 'douyin', 'kuaishou', 'xiaohongshu', 'weixin']) {
       assert.ok(PLATFORMS[p].cookieTip && PLATFORMS[p].cookieTip.hint, `${p} 应有登录提示`);
     }
+  });
+
+  await test('APP 旁听：模式注册、连接器工厂与 bilibili 兜底提示', async () => {
+    const { MODES } = require('../src/core/platforms');
+    assert.ok(MODES.app && MODES.app.name.includes('APP'));
+    assert.ok(PLATFORMS.douyin.modes.includes('app'), '抖音应支持 APP 旁听');
+    assert.ok(PLATFORMS.kuaishou.modes.includes('app'), '快手应支持 APP 旁听');
+    assert.ok(PLATFORMS.bilibili.modes.includes('real'));
+    assert.ok(!PLATFORMS.bilibili.modes.includes('app'), '直播姬弹幕由原生进程接收，不提供 APP 旁听模式');
+    for (const p of ['douyin', 'kuaishou']) {
+      assert.strictEqual(createConnector({ platform: p, mode: 'app', roomId: 'x' }), AppConnector);
+    }
+    // 直接把 AppConnector 指向 bilibili 时给出明确指引
+    const conn = new AppConnector({ platform: 'bilibili', roomId: '1', mode: 'app', options: {} }, { log: () => {} });
+    let err = null;
+    try { await conn.connect(); } catch (e) { err = e; }
+    assert.ok(err && err.fatal === true);
+    assert.ok(/从直播姬导入/.test(err.message) && /原生进程/.test(err.message));
   });
 
   await test('虎牙协议：baseinfo / 订阅 / 帧解析 / 弹幕 / 礼物 / 进房', () => {
@@ -1115,6 +1150,257 @@ async function main() {
     await assert.rejects(() => mgr3.start('douyin'), /未找到本机 Chrome/);
   });
 
+  await test('APP 桥接：DevTools 探测 / 目标解析 / Cookie 过滤 / 安装路径 / 登录态提取', async () => {
+    // 目标解析：过滤 service worker 与无调试地址的条目
+    const targets = appBridge.parseTargets([
+      { id: 'a', type: 'page', title: '直播伴侣', url: 'https://www.douyin.com/', webSocketDebuggerUrl: 'ws://127.0.0.1:9334/devtools/page/a' },
+      { id: 'b', type: 'service_worker', title: 'sw', url: 'https://www.douyin.com/sw.js', webSocketDebuggerUrl: 'ws://127.0.0.1:9334/devtools/page/b' },
+      { id: 'c', type: 'page', title: 'no-ws', url: 'https://www.douyin.com/' },
+    ]);
+    assert.strictEqual(targets.length, 1);
+    assert.strictEqual(targets[0].id, 'a');
+
+    // 探测 /json/version + /json/list
+    const fakeFetch = async (url) => {
+      if (String(url).endsWith('/json/version')) {
+        return { ok: true, json: async () => ({ Browser: 'Chrome/105', 'User-Agent': 'UA', webSocketDebuggerUrl: 'ws://127.0.0.1:9334/devtools/browser/1' }) };
+      }
+      if (String(url).endsWith('/json/list')) {
+        return { ok: true, json: async () => [{ id: 'p1', type: 'page', title: '抖音直播伴侣', url: 'https://www.douyin.com/', webSocketDebuggerUrl: 'ws://127.0.0.1:9334/devtools/page/p1' }] };
+      }
+      throw new Error(`未预期请求：${url}`);
+    };
+    const info = await appBridge.probeDevTools(9334, { fetchImpl: fakeFetch });
+    assert.strictEqual(info.browser, 'Chrome/105');
+    assert.strictEqual(info.targets.length, 1);
+    assert.strictEqual(info.targets[0].title, '抖音直播伴侣');
+    assert.strictEqual(await appBridge.probeDevTools(9334, { fetchImpl: async () => { throw new Error('ECONNREFUSED'); } }), null);
+    assert.strictEqual(await appBridge.probeDevTools(0), null);
+
+    // Cookie 按域名过滤、同名去重
+    const picked = appBridge.buildCookieHeader([
+      { name: 'SESSDATA', value: 's1', domain: '.bilibili.com' },
+      { name: 'buvid3', value: 'b1', domain: 'bilibili.com' },
+      { name: 'DedeUserID', value: '9', domain: '.bilibili.com' },
+      { name: 'SESSDATA', value: 'dup', domain: '.bilibili.com' },
+      { name: 'a1', value: 'x', domain: '.xiaohongshu.com' },
+    ], ['bilibili.com']);
+    assert.strictEqual(picked.header, 'SESSDATA=s1; buvid3=b1; DedeUserID=9');
+    assert.strictEqual(picked.cookies.length, 3);
+
+    // 安装路径候选：环境变量优先，其次常见目录
+    const cands = appBridge.appExeCandidates('bilibili', {
+      env: { ProgramFiles: 'C:/Program Files', LOCALAPPDATA: 'C:/Users/u/AppData/Local', DANMAKU_LIVEHIME_EXE: 'E:/livehime/livehime.exe' },
+      platformName: 'win32',
+    });
+    assert.strictEqual(cands[0], 'E:/livehime/livehime.exe');
+    assert.ok(cands.some((p) => p.replace(/\\/g, '/').endsWith('Program Files/bililive/livehime/livehime.exe')));
+    // 版本子目录中查找（直播姬新版布局）
+    const found = appBridge.findAppExe('bilibili', {
+      env: { DANMAKU_LIVEHIME_EXE: 'X:/none/livehime.exe' },
+      platformName: 'win32',
+      existsSync: (p) => p.replace(/\\/g, '/') === 'X:/none/5.15.0.7025/livehime.exe',
+      readdirSync: () => [
+        { isDirectory: () => true, name: '4.64.0.6430' },
+        { isDirectory: () => true, name: '5.15.0.7025' },
+      ],
+    });
+    assert.strictEqual(found.replace(/\\/g, '/'), 'X:/none/5.15.0.7025/livehime.exe');
+
+    // ensureAppDebugPort：不允许启动时直接报未找到
+    const noPort = async () => null;
+    let err = null;
+    try {
+      await appBridge.ensureAppDebugPort('douyin', { port: 9334, exe: 'C:/fake/StreamingTool.exe', launch: false, probeImpl: noPort });
+    } catch (e) { err = e; }
+    assert.ok(err && err.code === 'APP_NOT_FOUND' && err.status === 400 && /直播伴侣/.test(err.message));
+    // 自动带调试端口拉起（注入 launchImpl / waitImpl，不真正启动进程）
+    const launches = [];
+    const ensured = await appBridge.ensureAppDebugPort('douyin', {
+      port: 9334,
+      exe: 'C:/fake/StreamingTool.exe',
+      launch: true,
+      probeImpl: noPort,
+      launchImpl: (exe, opts) => { launches.push({ exe, opts }); return { pid: 1 }; },
+      waitImpl: async () => ({ port: 9334, browser: 'Chrome/120', targets: [] }),
+    });
+    assert.strictEqual(ensured.launched, true);
+    assert.strictEqual(launches.length, 1);
+    assert.strictEqual(launches[0].opts.port, 9334);
+    // 启动后端口仍未就绪 → APP_PORT_TIMEOUT
+    let timeoutErr = null;
+    try {
+      await appBridge.ensureAppDebugPort('douyin', {
+        port: 9334, exe: 'C:/fake/StreamingTool.exe', launch: true,
+        probeImpl: noPort, launchImpl: () => ({}), waitImpl: async () => null, timeoutMs: 10,
+      });
+    } catch (e) { timeoutErr = e; }
+    assert.ok(timeoutErr && timeoutErr.code === 'APP_PORT_TIMEOUT' && timeoutErr.status === 504);
+
+    // AppSession：二进制帧按 base64 解码，文本帧按 utf8
+    const listeners = {};
+    const sent = [];
+    const fakeClient = {
+      connect: async () => fakeClient,
+      send: async (method) => { sent.push(method); return { cookies: [] }; },
+      on: (ev, fn) => { listeners[ev] = fn; },
+      close: () => {},
+    };
+    const session = new appBridge.AppSession({ port: 9334, clientFactory: () => fakeClient, refreshMs: 60000, fetchImpl: fakeFetch });
+    const frames = [];
+    session.on('frame', (f) => frames.push(f));
+    await session.start();
+    assert.ok(sent.includes('Network.enable'), '应开启 Network 域');
+    listeners['Network.webSocketCreated']({ requestId: 'rq1', url: 'wss://webcast/im/push/v2' });
+    listeners['Network.webSocketFrameReceived']({ requestId: 'rq1', response: { opcode: 2, payloadData: Buffer.from('hello-bin').toString('base64') } });
+    listeners['Network.webSocketFrameReceived']({ requestId: 'rq1', response: { opcode: 1, payloadData: 'hello-text' } });
+    assert.strictEqual(frames.length, 2);
+    assert.strictEqual(frames[0].url, 'wss://webcast/im/push/v2');
+    assert.strictEqual(frames[0].data.toString(), 'hello-bin');
+    assert.strictEqual(frames[1].data.toString(), 'hello-text');
+    session.stop();
+
+    // extractAppCookies：正常提取 / 未登录（缺 SESSDATA）
+    const fakeSession = (cookies) => ({ start: async () => {}, get targetCount() { return 1; }, getAllCookies: async () => cookies, stop: () => {} });
+    const ext = await appBridge.extractAppCookies('douyin', {
+      port: 9334,
+      fetchImpl: fakeFetch,
+      sessionFactory: () => fakeSession([
+        { name: 'sessionid', value: 'sid-1', domain: '.douyin.com' },
+        { name: 'other', value: 'x', domain: '.example.com' },
+      ]),
+    });
+    assert.strictEqual(ext.cookie, 'sessionid=sid-1');
+    assert.strictEqual(ext.launched, false);
+    let notLogged = null;
+    try {
+      await appBridge.extractAppCookies('bilibili', {
+        port: 9333,
+        fetchImpl: fakeFetch,
+        sessionFactory: () => fakeSession([{ name: 'buvid3', value: 'b', domain: '.bilibili.com' }]),
+      });
+    } catch (e) { notLogged = e; }
+    assert.ok(notLogged && notLogged.code === 'APP_NOT_LOGGED_IN' && notLogged.status === 400 && /未登录/.test(notLogged.message));
+  });
+
+  await test('APP 旁听：帧解码复用抖音/快手/B站解码器并映射事件', () => {
+    const events = [];
+    const metas = [];
+    const mk = (platform) => {
+      const c = new AppConnector({ platform, roomId: 'r1', mode: 'app', options: {} }, { log: () => {} });
+      c.emitEvent = (e) => events.push(e);
+      c.emitMeta = (m) => metas.push(m);
+      return c;
+    };
+    // 抖音：弹幕 + 礼物（复用 DouyinConnector._handleMessage）
+    const dc = mk('douyin');
+    const r1 = decodeAppFrame('douyin', buildDouyinPushFrame('WebcastChatMessage', '来自直播伴侣的弹幕'), dc._handlers());
+    assert.deepStrictEqual(r1, { recognized: true, count: 1 });
+    const r2 = decodeAppFrame('douyin', buildDouyinPushFrame('WebcastGiftMessage', ''), dc._handlers());
+    assert.strictEqual(r2.count, 1);
+    assert.strictEqual(events[0].type, 'danmaku');
+    assert.strictEqual(events[0].content, '来自直播伴侣的弹幕');
+    assert.strictEqual(events[0].user.name, '直播伴侣观众');
+    assert.strictEqual(events[1].type, 'gift');
+    assert.strictEqual(events[1].gift.name, '小心心');
+    assert.strictEqual(events[1].gift.count, 2);
+    assert.strictEqual(events[1].gift.unit, 1, '10 抖币/个 = 1 元');
+    // 无法识别的二进制帧不误判
+    assert.deepStrictEqual(decodeAppFrame('douyin', Buffer.from([1, 2, 3, 4, 5])), { recognized: false, count: 0 });
+
+    // 快手：310 SCWebFeedPush → 弹幕 + 在线人数（复用 KuaishouConnector._handlePushPayload）
+    const kc = mk('kuaishou');
+    const wUser = new ProtoWriter().stringField(1, 'u1').stringField(2, '老铁甲').stringField(3, 'https://i/a.png');
+    const wCmt = new ProtoWriter().stringField(1, 'c1').bytesField(2, wUser.toBuffer()).stringField(3, '快手弹幕');
+    const wOuter = new ProtoWriter().stringField(1, '1.5w').bytesField(5, wCmt.toBuffer());
+    const kFrame = ks.buildSocketMessage(310, wOuter.toBuffer());
+    const kr = decodeAppFrame('kuaishou', kFrame, kc._handlers());
+    assert.strictEqual(kr.recognized, true);
+    assert.strictEqual(events[2].type, 'danmaku');
+    assert.strictEqual(events[2].content, '快手弹幕');
+    assert.strictEqual(events[2].user.name, '老铁甲');
+    assert.ok(metas.some((m) => m.online === 15000), '快手 APP 帧应带出在线人数');
+
+    // 哔哩哔哩帧格式同样受支持（供支持 CDP 的网页 / 混合场景复用）
+    const bc = mk('bilibili');
+    const bFrame = encodePacket(5, JSON.stringify({ cmd: 'DANMU_MSG', info: [[], 'B站弹幕测试', [42, 'B站观众']] }));
+    const br = decodeAppFrame('bilibili', bFrame, bc._handlers());
+    assert.deepStrictEqual(br, { recognized: true, count: 1 });
+    assert.strictEqual(events[3].type, 'danmaku');
+    assert.strictEqual(events[3].content, 'B站弹幕测试');
+    assert.strictEqual(events[3].user.name, 'B站观众');
+  });
+
+  await test('AccountStore：APP 导入登录态（source=app）持久化', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'danmaku-app-acc-'));
+    try {
+      const store = new AccountStore({ dataDir: dir, log: () => {}, autoStart: false });
+      const acc = store.setFromApp('bilibili', {
+        cookie: 'SESSDATA=app-cookie; bili_jct=1',
+        profile: { uid: '900', uname: '直播姬主播', avatar: 'https://i/a.jpg' },
+      });
+      assert.strictEqual(acc.source, 'app');
+      assert.strictEqual(acc.loggedIn, true);
+      assert.strictEqual(acc.refreshable, false);
+      assert.strictEqual(acc.uname, '直播姬主播');
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, 'accounts.json'), 'utf8'));
+      assert.strictEqual(saved.accounts.bilibili.source, 'app');
+      const reloaded = new AccountStore({ dataDir: dir, log: () => {}, autoStart: false });
+      assert.strictEqual(reloaded.getSafe('bilibili').source, 'app');
+      assert.strictEqual(reloaded.getCookie('bilibili'), 'SESSDATA=app-cookie; bili_jct=1');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await test('APP 旁听端到端：无头 Chrome 旁听页面 WebSocket 二进制帧', async () => {
+    const { findBrowser, openBrowser } = require('../src/core/browser');
+    const { WsServer } = require('../src/ws/ws-server');
+    if (!findBrowser()) {
+      console.log('    （跳过：本机未找到 Chrome / Edge）');
+      return;
+    }
+    const wsSrv = new WsServer();
+    let wsPort = 0;
+    wsSrv.onOpen = (client) => {
+      let n = 0;
+      const t = setInterval(() => {
+        if (client.closed || n >= 40) { clearInterval(t); return; }
+        n++;
+        client.sendBinary(buildDouyinPushFrame('WebcastChatMessage', `直播伴侣弹幕#${n}`));
+      }, 180);
+      if (t.unref) t.unref();
+    };
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><meta charset="utf-8"><title>抖音直播伴侣</title><script>new WebSocket('ws://127.0.0.1:${wsPort}/webcast/im/push/v2');</script>`);
+    });
+    srv.on('upgrade', (req, socket) => wsSrv.handleUpgrade(req, socket));
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    wsPort = srv.address().port;
+    let browser = null;
+    try {
+      browser = await openBrowser({ url: `http://127.0.0.1:${wsPort}/`, headless: true, timeoutMs: 25000 });
+      const conn = new AppConnector({
+        platform: 'douyin', roomId: 'demo', mode: 'app', label: '',
+        options: { appPort: browser.port, autoLaunch: false },
+      }, { log: () => {} });
+      const events = [];
+      conn.on('event', (e) => events.push(e));
+      await conn.connect();
+      for (let i = 0; i < 40 && !events.some((e) => e.type === 'danmaku'); i++) await sleep(100);
+      conn.disconnect();
+      const dm = events.find((e) => e.type === 'danmaku');
+      assert.ok(dm, '应旁听到弹幕事件');
+      assert.ok(/^直播伴侣弹幕#\d+$/.test(dm.content), `弹幕内容异常：${dm && dm.content}`);
+      assert.strictEqual(dm.user.name, '直播伴侣观众');
+    } finally {
+      if (browser) { try { await browser.close(); } catch (_) { /* 忽略 */ } }
+      wsSrv.close();
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
   console.log('\n端到端测试（临时端口 + 临时数据目录）');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'danmaku-hub-test-'));
   const port = 18787 + Math.floor(Math.random() * 200);
@@ -1155,6 +1441,9 @@ async function main() {
       assert.strictEqual(s.data.rooms.length, 0);
       assert.ok(s.data.platforms.length >= 6);
       assert.ok(s.data.modes.demo && s.data.modes.real && s.data.modes.bridge);
+      assert.ok(s.data.modes.app && /APP/.test(s.data.modes.app.name), '应注册 APP 旁听模式');
+      const dy = s.data.platforms.find((p) => p.id === 'douyin');
+      assert.ok(dy && dy.modes.includes('app'), '抖音平台应开放 app 模式');
     });
 
     let wsClient;
@@ -1403,6 +1692,35 @@ async function main() {
       assert.strictEqual(del.status, 200);
       const after = await api('GET', '/api/accounts');
       assert.strictEqual(after.data.accounts.douyin, undefined);
+
+      // 从 APP 导入登录态：不支持的平台直接拒绝（不实际启动 APP）
+      const appUnsupported = await api('POST', '/api/accounts/huya/app-import');
+      assert.strictEqual(appUnsupported.status, 400);
+      assert.ok(/不支持/.test(appUnsupported.data.error));
+    });
+
+    await test('APP 旁听：房间创建与调试端口缺失错误', async () => {
+      const net = require('net');
+      const deadPort = await new Promise((resolve) => {
+        const s = net.createServer();
+        s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+      });
+      const created = await api('POST', '/api/rooms', {
+        platform: 'douyin', roomId: 'app-room-1', mode: 'app', label: '伴侣旁听',
+        options: { appPort: deadPort, autoLaunch: false },
+      });
+      assert.strictEqual(created.status, 201);
+      assert.strictEqual(created.data.room.mode, 'app');
+      let room = created.data.room;
+      for (let i = 0; i < 40 && room.status !== 'error'; i++) {
+        await sleep(100);
+        const st = await api('GET', '/api/state');
+        room = st.data.rooms.find((r) => r.key === 'douyin:app-room-1') || room;
+      }
+      assert.strictEqual(room.status, 'error');
+      assert.ok(/直播伴侣|调试端口/.test(room.error || ''), `应提示直播伴侣调试端口：${room.error}`);
+      const del = await api('DELETE', `/api/rooms/${encodeURIComponent('douyin:app-room-1')}`);
+      assert.strictEqual(del.status, 200);
     });
 
     await test('参数校验与静态资源', async () => {
