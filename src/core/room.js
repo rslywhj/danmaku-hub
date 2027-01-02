@@ -79,6 +79,8 @@ function normalizeEvent(room, raw) {
       unit,
       value: Math.round(unit * count * 100) / 100,
     };
+    // 连击批次号：同一批次内的多次投喂在 Hub 中合并为一条事件并递增数量
+    if (type === 'gift' && g.comboId) event.gift.comboId = String(g.comboId).slice(0, 120);
   }
   if (raw.content) event.content = String(raw.content).slice(0, 300);
   return event;

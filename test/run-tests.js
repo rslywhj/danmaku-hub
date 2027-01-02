@@ -178,6 +178,7 @@ async function main() {
     const giftInfo = new ProtoWriter().stringField(1, 'https://i0.hdslb.com/gift.png').toBuffer();
     const gift1 = new ProtoWriter().varintField(1, 31036).stringField(2, '小花花').varintField(3, 3)
       .varintField(5, 100).varintField(7, 300).stringField(8, 'gold').varintField(10, 1798897982)
+      .varintField(11, 3).stringField(12, 'batch:combo:gift1').varintField(13, 10).varintField(14, 300)
       .stringField(18, '投喂').bytesField(35, giftInfo).toBuffer();
     const gift2 = new ProtoWriter().varintField(1, 33988).stringField(2, '人气票').varintField(3, 10)
       .varintField(5, 100).varintField(7, 1000).stringField(8, 'gold').toBuffer();
@@ -200,6 +201,9 @@ async function main() {
     assert.strictEqual(parsed.gifts[0].totalCoin, 300);
     assert.strictEqual(parsed.gifts[0].coinType, 'gold');
     assert.strictEqual(parsed.gifts[0].icon, 'https://i0.hdslb.com/gift.png');
+    assert.strictEqual(parsed.gifts[0].comboNum, 3, '字段 11 为累计连击次数');
+    assert.strictEqual(parsed.gifts[0].batchComboId, 'batch:combo:gift1', '字段 12 为连击批次号');
+    assert.strictEqual(parsed.gifts[0].comboTotalCoin, 300, '字段 14 为连击累计金瓜子');
     assert.strictEqual(decodeSendGiftV2(''), null);
 
     const events = [];
@@ -219,6 +223,7 @@ async function main() {
     assert.strictEqual(events[0].gift.name, '小花花');
     assert.strictEqual(events[0].gift.count, 3);
     assert.ok(Math.abs(events[0].gift.unit - 0.1) < 1e-9, '300 金瓜子 / 3 个 = 0.1 元/个');
+    assert.strictEqual(events[0].gift.comboId, 'batch:combo:gift1', '礼物事件应保留连击批次号');
     assert.strictEqual(events[1].gift.name, '人气票');
     assert.strictEqual(events[1].gift.count, 10);
     assert.ok(Math.abs(events[1].gift.unit - 0.1) < 1e-9);
@@ -226,6 +231,26 @@ async function main() {
     assert.strictEqual(events[2].user.avatar, 'https://example.com/sc.jpg');
     assert.deepStrictEqual(events[2].user.guard, { level: 1, name: '舰长' });
     assert.strictEqual(events[2].gift.unit, 30);
+  });
+
+  await test('B 站礼物连击：按累计连击金额换算数量并保留批次号', async () => {
+    // 真实 SEND_GIFT_V2 连击样本：num=1、单价 100、combo_num=3、combo_total_coin=300
+    const comboGift = new ProtoWriter().varintField(1, 33988).stringField(2, '人气票').varintField(3, 1)
+      .varintField(5, 100).varintField(7, 100).stringField(8, 'gold').varintField(10, 1798897982)
+      .varintField(11, 3).stringField(12, 'batch:gift:combo_id:1:2:33988:1798900890').varintField(13, 10).varintField(14, 300)
+      .toBuffer();
+    const pb = new ProtoWriter().varintField(1, 100).stringField(2, '连击观众').stringField(3, 'https://i2.hdslb.com/combo.jpg').bytesField(10, comboGift).toBuffer();
+    const events = [];
+    const conn = new BilibiliConnector({ platform: 'bilibili', roomId: '1', key: 'bilibili:1', options: {} }, {});
+    conn.emitEvent = (e) => events.push(e);
+    conn._handleCommand({ cmd: 'SEND_GIFT_V2', data: { pb: pb.toString('base64') } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(events.length, 1);
+    assert.strictEqual(events[0].type, 'gift');
+    assert.strictEqual(events[0].content, '送出 人气票 ×3');
+    assert.strictEqual(events[0].gift.count, 3, '连击数量应为累计连击数，而不是单次 num');
+    assert.ok(Math.abs(events[0].gift.unit - 0.1) < 1e-9);
+    assert.strictEqual(events[0].gift.comboId, 'batch:gift:combo_id:1:2:33988:1798900890');
   });
 
   await test('B 站头像查询：匿名名片接口、并发缓存与限流退避', async () => {
@@ -1684,6 +1709,59 @@ async function main() {
       assert.deepStrictEqual(pushed[0].user.medal, { name: '粉丝团', level: 5 });
       assert.deepStrictEqual(pushed[0].user.guard, { level: 1, name: '舰长' });
       assert.strictEqual(pushed[0].user.member, 'VIP');
+    });
+
+    await test('礼物连击合并：同一 comboId 原地计数，逐条推进不刷屏也不丢失', async () => {
+      const created = await api('POST', '/api/rooms', { platform: 'douyin', roomId: 'dy-combo', label: '连击测试', mode: 'bridge' });
+      assert.strictEqual(created.status, 201);
+      const wsMsgs = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      ws.addEventListener('message', (e) => {
+        try { wsMsgs.push(JSON.parse(e.data)); } catch (_) { /* noop */ }
+      });
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('WS 连接超时')), 3000);
+        ws.addEventListener('open', () => { clearTimeout(t); resolve(); });
+        ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('WS 连接失败')); });
+      });
+      const g = (count, comboId = 'combo-1') => ({
+        type: 'gift', user: { id: 'u9', name: '连击观众' },
+        gift: { name: '小心心', count, unit: 0.1, comboId },
+      });
+      try {
+        const pushed = await api('POST', '/api/ingest', {
+          platform: 'douyin', roomId: 'dy-combo',
+          events: [g(1), g(2), g(3), g(3), g(1, 'combo-2')],
+        });
+        assert.strictEqual(pushed.status, 202);
+        assert.strictEqual(pushed.data.accepted, 4, '首次 + 递增 2/3 + 新批次 = 4 条；重复累计值忽略');
+        assert.strictEqual(pushed.data.skipped, 1);
+        let rows = [];
+        for (let i = 0; i < 30; i++) {
+          const ev = await api('GET', '/api/events?limit=500');
+          rows = ev.data.events.filter((e) => e.roomKey === 'douyin:dy-combo');
+          if (rows.length >= 2) break;
+          await sleep(100);
+        }
+        assert.strictEqual(rows.length, 2, '同一连击批次只保留一条事件');
+        assert.strictEqual(rows[0].gift.count, 3);
+        assert.ok(Math.abs(rows[0].gift.value - 0.3) < 1e-9);
+        assert.strictEqual(rows[0].content, '送出 小心心 ×3');
+        assert.strictEqual(rows[1].gift.count, 1);
+        const stats = await api('GET', '/api/state');
+        assert.strictEqual(stats.data.stats.byRoom['douyin:dy-combo'].gift, 2);
+        assert.ok(Math.abs(stats.data.stats.byRoom['douyin:dy-combo'].giftValue - 0.4) < 1e-9, '礼物金额按合并后的累计数量统计');
+        let updates = [];
+        for (let i = 0; i < 30; i++) {
+          updates = wsMsgs.filter((m) => m.type === 'event' && m.update && m.event.roomKey === 'douyin:dy-combo');
+          if (updates.length >= 2) break;
+          await sleep(100);
+        }
+        assert.deepStrictEqual(updates.map((m) => m.event.gift.count), [2, 3], '连击更新应广播递增后的数量');
+        assert.ok(updates.every((m) => m.event.id === rows[0].id), '更新沿用同一事件 id，前端据此原地更新');
+      } finally {
+        try { ws.close(); } catch (_) { /* noop */ }
+      }
     });
 
     await test('断开 / 重连 / 移除房间', async () => {

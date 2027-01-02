@@ -174,7 +174,7 @@
     if (!msg || !msg.type) return;
     switch (msg.type) {
       case 'snapshot': applySnapshot(msg.state); break;
-      case 'event': onEvent(msg.event); break;
+      case 'event': onEvent(msg.event, Boolean(msg.update)); break;
       case 'room': onRoom(msg.room); break;
       case 'roomRemoved':
         state.rooms.delete(msg.key);
@@ -633,8 +633,31 @@
     window.requestAnimationFrame(() => { wrap.scrollTop = wrap.scrollHeight; });
   }
 
-  function onEvent(ev) {
+  function findFeedNode(id) {
+    if (!id) return null;
+    for (const node of els.feed.children) {
+      if (node.dataset.id === id) return node;
+    }
+    return null;
+  }
+
+  function onEvent(ev, isUpdate) {
     if (!ev || !ev.type) return;
+    if (isUpdate) {
+      // 连击礼物合并更新：按事件 id 原地替换行，数量/金额递增，不新增刷屏
+      const idx = ev.id ? state.events.findIndex((e) => e.id === ev.id) : -1;
+      if (idx >= 0) state.events[idx] = ev;
+      const pidx = ev.id ? state.pending.findIndex((e) => e.id === ev.id) : -1;
+      if (pidx >= 0) state.pending[pidx] = ev;
+      const node = findFeedNode(ev.id);
+      if (node) {
+        if (passesFilter(ev)) node.replaceWith(createMsgNode(ev));
+        else { node.remove(); updateFeedMeta(els.feed.children.length); }
+        return;
+      }
+      // 已滚出列表或尚未展示过则忽略；暂停中已更新暂存队列
+      if (idx >= 0 || state.paused) return;
+    }
     state.events.push(ev);
     if (state.events.length > 800) state.events.splice(0, state.events.length - 800);
 

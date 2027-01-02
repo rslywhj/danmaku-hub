@@ -25,6 +25,8 @@ class Store {
 
   /** 去重：短时间窗口内相同来源、相同用户、相同内容视为重复（外部推送/重连回放常见） */
   isDuplicate(ev) {
+    // 连击礼物由 Hub 按 comboId 合并（数量递增），不能按短窗口内容去重，否则连击次数会丢
+    if (ev.type === 'gift' && ev.gift && ev.gift.comboId) return false;
     const key = [
       ev.platform, ev.roomId, ev.type, ev.user?.name || '',
       ev.type === 'gift' ? `${ev.gift?.name || ''}x${ev.gift?.count || 1}` : ev.content,
@@ -103,6 +105,24 @@ class Store {
 
   roomStats(roomKey) {
     return this.byRoom.get(roomKey) || { total: 0, danmaku: 0, gift: 0, giftValue: 0, like: 0, enter: 0, follow: 0, share: 0 };
+  }
+
+  /** 礼物连击合并后按金额差额调整统计：礼物事件次数不变，只增加价值与送礼人贡献 */
+  updateGiftValue(ev, delta) {
+    const d = round2(delta);
+    if (!d) return;
+    this.totals.giftValue = round2(this.totals.giftValue + d);
+    const plat = this.byPlatform.get(ev.platform);
+    if (plat) plat.giftValue = round2(plat.giftValue + d);
+    const rs = this.byRoom.get(ev.roomKey);
+    if (rs) rs.giftValue = round2(rs.giftValue + d);
+    if (ev.user?.name) {
+      const g = this.gifters.get(`${ev.platform}|${ev.user.name}`);
+      if (g) {
+        g.value = round2(g.value + d);
+        if ((ev.gift?.value || 0) > 0) g.topGift = ev.gift?.name || g.topGift;
+      }
+    }
   }
 
   resetRoom(roomKey) {

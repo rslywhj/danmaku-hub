@@ -319,15 +319,23 @@
       gn.className = 'o-gift-name';
       gn.textContent = g.name || '礼物';
       text.appendChild(gn);
-      text.appendChild(document.createTextNode(` ×${g.count || 1}`));
+      const countNode = document.createTextNode(` ×${g.count || 1}`);
+      text.appendChild(countNode);
       main.appendChild(text);
       const val = document.createElement('span');
       val.className = 'o-val';
-      const value = g.value != null ? g.value : (g.unit || 0) * (g.count || 1);
-      val.textContent = `¥${Math.round(value * 100) / 100}`;
+      const fmtVal = (gg) => `¥${Math.round((gg.value != null ? gg.value : (gg.unit || 0) * (gg.count || 1)) * 100) / 100}`;
+      val.textContent = fmtVal(g);
       main.appendChild(val);
       row.appendChild(head);
       row.appendChild(main);
+      // 连击合并更新：原地更新数量与金额，不新增行
+      row._updateWith = (next) => {
+        const ng = (next && next.gift) || {};
+        if (ng.name) gn.textContent = ng.name;
+        countNode.nodeValue = ` ×${ng.count || 1}`;
+        val.textContent = fmtVal(ng);
+      };
       return row;
     }
 
@@ -399,6 +407,7 @@
 
   function pushRow(ev) {
     const row = createRow(ev);
+    row.dataset.id = ev.id || '';
     row._ev = ev;
     stage.appendChild(row);
     trimRows();
@@ -418,6 +427,19 @@
       if (ms > 0) row._timer = setTimeout(remove, ms);
     };
     row._scheduleRemove(displayMsFor(ev));
+  }
+
+  /** 连击礼物更新：找到同 id 的行原地更新数量/金额，并重新计算停留时间 */
+  function updateRow(ev) {
+    if (!ev || !ev.id) return false;
+    for (const row of Array.from(stage.children)) {
+      if (row.dataset.id !== ev.id || row.classList.contains('out')) continue;
+      if (typeof row._updateWith === 'function') row._updateWith(ev);
+      row._ev = ev;
+      if (typeof row._scheduleRemove === 'function') row._scheduleRemove(displayMsFor(ev));
+      return true;
+    }
+    return false;
   }
 
   /** 停留时长配置变化时，同步已显示行的移除计时（醒目留言按各自金额重新计算） */
@@ -536,7 +558,9 @@
         for (const ev of recent) pushRow(ev);
       } else if (msg.type === 'settings') {
         applyServerSettings(msg.settings);
-      } else if (msg.type === 'event' && !demo && shouldShow(msg.event)) {
+      } else if (msg.type === 'event' && !demo) {
+        if (!shouldShow(msg.event)) return;
+        if (msg.update && updateRow(msg.event)) return;
         pushRow(msg.event);
       } else if (msg.type === 'cleared' && !demo) {
         reset();

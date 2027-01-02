@@ -132,7 +132,11 @@ function decodeSendGiftV2(pbBase64) {
   const out = { uid: '', uname: '', face: '', guardLevel: 0, medal: null, gifts: [] };
 
   const parseGift = (sub) => {
-    const gift = { giftId: '', giftName: '', num: 1, price: 0, totalCoin: 0, coinType: 'gold', timestamp: 0, action: '', icon: '' };
+    const gift = {
+      giftId: '', giftName: '', num: 1, price: 0, totalCoin: 0, coinType: 'gold', timestamp: 0, action: '', icon: '',
+      // 连击信息：11=连击次数（累计）、12=batch_combo_id（同一批次唯一）、14=连击累计金瓜子
+      comboNum: 1, batchComboId: '', comboTotalCoin: 0,
+    };
     eachField(sub, (field, wire, r) => {
       if (field === 1 && wire === 0) gift.giftId = String(r.readInt());
       else if (field === 2 && wire === 2) gift.giftName = r.readString();
@@ -141,6 +145,9 @@ function decodeSendGiftV2(pbBase64) {
       else if (field === 7 && wire === 0) gift.totalCoin = r.readInt();
       else if (field === 8 && wire === 2) gift.coinType = r.readString();
       else if (field === 10 && wire === 0) gift.timestamp = r.readInt();
+      else if (field === 11 && wire === 0) gift.comboNum = r.readInt();
+      else if (field === 12 && wire === 2) gift.batchComboId = r.readString();
+      else if (field === 14 && wire === 0) gift.comboTotalCoin = r.readInt();
       else if (field === 18 && wire === 2) gift.action = r.readString();
       else if (field === 35 && wire === 2) {
         eachField(r.readBytes(), (f2, w2, r2) => {
@@ -571,12 +578,14 @@ class BilibiliConnector extends BaseConnector {
       const num = Math.max(1, Number(d.num || 1));
       const totalCoin = Number(d.total_coin || 0);
       const unit = totalCoin > 0 ? totalCoin / num / 1000 : Number(d.price || 0) / 1000;
+      const gift = { name: d.giftName || '礼物', count: num, unit: Math.max(0, unit) };
+      if (d.batch_combo_id) gift.comboId = String(d.batch_combo_id);
       emitEvent({
         type: 'gift',
         content: `送出 ${d.giftName || '礼物'} ×${num}`,
         ts: now,
         user: { id: String(d.uid ?? ''), name: String(d.uname ?? '匿名用户'), guard: biliGuard(d.guard_level) },
-        gift: { name: d.giftName || '礼物', count: num, unit: Math.max(0, unit) },
+        gift,
       });
     } else if (cmd === 'SEND_GIFT_V2') {
       // 新版礼物走 data.pb（base64 protobuf），可包含多条礼物；旧版 SEND_GIFT JSON 仍保留兼容
@@ -585,10 +594,18 @@ class BilibiliConnector extends BaseConnector {
         const guard = biliGuard(parsed.guardLevel);
         for (const item of parsed.gifts) {
           const num = Math.max(1, Number(item.num || 1));
-          const unit = (item.totalCoin > 0 ? item.totalCoin / num : item.price) / 1000;
+          // 单次单价（金瓜子）：total_coin 是本次数量对应金额，缺省退回 price
+          const perCoin = item.totalCoin > 0 ? item.totalCoin / num : item.price;
+          // 连击时每次推送会带累计连击数 combo_num 与累计金瓜子 combo_total_coin，
+          // 展示总数取连击累计数量（按金额换算更稳妥），不要只显示本次 num
+          let count = num;
+          if (item.comboTotalCoin > 0 && perCoin > 0) count = Math.max(num, Math.round(item.comboTotalCoin / perCoin));
+          else if (item.comboNum > 1) count = Math.max(num, item.comboNum);
+          const gift = { name: item.giftName || '礼物', count, unit: Math.max(0, perCoin / 1000) };
+          if (item.batchComboId) gift.comboId = item.batchComboId;
           emitEvent({
             type: 'gift',
-            content: `送出 ${item.giftName || '礼物'} ×${num}`,
+            content: `送出 ${gift.name} ×${count}`,
             ts: now,
             user: {
               id: parsed.uid,
@@ -597,7 +614,7 @@ class BilibiliConnector extends BaseConnector {
               guard,
               medal: parsed.medal,
             },
-            gift: { name: item.giftName || '礼物', count: num, unit: Math.max(0, unit) },
+            gift,
           });
         }
       }

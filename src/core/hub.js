@@ -11,6 +11,10 @@ const {
 } = require('./overlay');
 
 const INGEST_TYPES = new Set(['danmaku', 'gift', 'like', 'enter', 'follow', 'share', 'superchat']);
+// 礼物连击批次保留时长：同一 batch 期间持续推送会不断续期，连击结束后过期自动清理
+const GIFT_COMBO_TTL = 10 * 60 * 1000;
+const GIFT_COMBO_MAX = 800;
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const DEFAULT_CONFIG = {
   version: 1,
   ingestToken: '',
@@ -32,6 +36,7 @@ class Hub {
     this.statsTimer = null;
     this.statsDirty = false;
     this.sysSeq = 0;
+    this.giftCombos = new Map();
     this.log = log || ((level, msg) => console.log(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] [${level}] ${msg}`));
     this.connectorContext = {
       log: this.log,
@@ -266,14 +271,58 @@ class Hub {
   /* ---------------- 事件处理 ---------------- */
 
   handleConnectorEvent(room, raw) {
-    if (!raw || typeof raw !== 'object') return;
-    if (this.rooms.get(room.key) !== room) return;
+    if (!raw || typeof raw !== 'object') return 'ignored';
+    if (this.rooms.get(room.key) !== room) return 'ignored';
     const ev = normalizeEvent(room, raw);
     if (!INGEST_TYPES.has(ev.type)) ev.type = 'danmaku';
     ev.ts = Date.now();
-    if (!this.store.push(ev)) return;
+    // 同一连击批次的礼物合并到第一条事件上，数量原地递增而不是逐条刷屏或被去重丢掉
+    const combo = this._mergeGiftCombo(ev);
+    if (combo.status === 'ignored') return 'ignored';
+    if (combo.status === 'merged') {
+      if (combo.delta && typeof this.store.updateGiftValue === 'function') {
+        this.store.updateGiftValue(combo.event, combo.delta);
+      }
+      this.broadcast({ type: 'event', event: combo.event, update: true });
+      this.scheduleStats();
+      return 'merged';
+    }
+    if (!this.store.push(ev)) return 'dropped';
+    this._rememberGiftCombo(ev);
     this.broadcast({ type: 'event', event: ev });
     this.scheduleStats();
+    return 'new';
+  }
+
+  /** 合并同一组合批次的礼物连击：累计数量只增不减，重复累计值直接忽略 */
+  _mergeGiftCombo(ev) {
+    if (!ev || ev.type !== 'gift' || !ev.gift || !ev.gift.comboId) return { status: 'new' };
+    const key = `${ev.roomKey}|${ev.gift.comboId}`;
+    const now = ev.ts || Date.now();
+    const rec = this.giftCombos.get(key);
+    if (!rec || now - rec.lastAt > GIFT_COMBO_TTL) return { status: 'new' };
+    rec.lastAt = now;
+    const prev = rec.event;
+    if (ev.gift.count <= (prev.gift.count || 1)) return { status: 'ignored' };
+    const before = round2(prev.gift.value || 0);
+    prev.gift.count = ev.gift.count;
+    prev.gift.value = round2((prev.gift.unit || 0) * prev.gift.count);
+    prev.content = `送出 ${prev.gift.name} ×${prev.gift.count}`;
+    return { status: 'merged', event: prev, delta: round2(prev.gift.value - before) };
+  }
+
+  _rememberGiftCombo(ev) {
+    if (!ev || ev.type !== 'gift' || !ev.gift || !ev.gift.comboId) return;
+    const key = `${ev.roomKey}|${ev.gift.comboId}`;
+    this.giftCombos.set(key, { event: ev, lastAt: ev.ts || Date.now() });
+    if (this.giftCombos.size <= GIFT_COMBO_MAX) return;
+    const cutoff = Date.now() - GIFT_COMBO_TTL;
+    for (const [k, rec] of this.giftCombos) {
+      if (rec.lastAt < cutoff) this.giftCombos.delete(k);
+    }
+    while (this.giftCombos.size > GIFT_COMBO_MAX) {
+      this.giftCombos.delete(this.giftCombos.keys().next().value);
+    }
   }
 
   pushSystemEvent(room, content) {
@@ -328,9 +377,8 @@ class Hub {
     let skipped = 0;
     for (const raw of events) {
       if (!raw || typeof raw !== 'object') { skipped++; continue; }
-      const before = this.store.totals.total;
-      this.handleConnectorEvent(room, raw);
-      if (this.store.totals.total > before) accepted++; else skipped++;
+      const result = this.handleConnectorEvent(room, raw);
+      if (result === 'new' || result === 'merged') accepted++; else skipped++;
     }
     return { accepted, skipped, room: room.toJSON() };
   }
