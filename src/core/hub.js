@@ -9,6 +9,9 @@ const {
   OVERLAY_DEFAULTS, OVERLAY_THEMES, OVERLAY_TYPE_OPTIONS, OVERLAY_EXTRA_OPTIONS,
   normalizeOverlay, normalizeAliases,
 } = require('./overlay');
+const {
+  SEND_CAPABILITIES, MAX_SEND_TEXT, normalizeSendText, getSendCapability, sendToRoom,
+} = require('./sender');
 
 const INGEST_TYPES = new Set(['danmaku', 'gift', 'like', 'enter', 'follow', 'share', 'superchat']);
 // 礼物连击批次保留时长：同一 batch 期间持续推送会不断续期，连击结束后过期自动清理
@@ -383,6 +386,73 @@ class Hub {
     return { accepted, skipped, room: room.toJSON() };
   }
 
+  /* ---------------- 跨平台发送弹幕 ---------------- */
+
+  /** 房间发送用 Cookie：优先房间自带 Cookie，其次平台登录态仓库 */
+  cookieForSend(room) {
+    const own = room && room.options ? room.options.cookie : '';
+    if (typeof own === 'string' && own.trim()) return own.trim();
+    return this.accounts ? (this.accounts.getCookie(room.platform) || '') : '';
+  }
+
+  /**
+   * 同时向多个房间发送一条弹幕。
+   * 模拟弹幕 / 外部推流房间做「本地回显」（仅进入聚合台看板与浮层）；
+   * 真实房间按平台调用发送接口；不支持的平台返回明确的失败原因。
+   */
+  async sendDanmaku(payload = {}) {
+    const text = normalizeSendText(payload && payload.text);
+    if (!text) throw this._err(400, '请输入要发送的弹幕内容');
+
+    let targets = Array.isArray(payload.targets)
+      ? payload.targets.map((k) => String(k == null ? '' : k).trim()).filter(Boolean)
+      : [];
+    if (!targets.length && payload.all) {
+      targets = Array.from(this.rooms.values()).filter((r) => getSendCapability(r).supported).map((r) => r.key);
+    }
+    targets = Array.from(new Set(targets));
+    if (!targets.length) throw this._err(400, '请选择要发送的房间');
+    if (targets.length > 50) throw this._err(400, '单次最多同时发送到 50 个房间');
+
+    const results = await Promise.all(targets.map(async (key) => {
+      const room = this.rooms.get(key);
+      const base = {
+        key,
+        platform: room ? room.platform : '',
+        roomId: room ? room.roomId : '',
+        label: room ? (room.label || PLATFORMS[room.platform]?.name || room.platform) : key,
+      };
+      if (!room) return { ...base, ok: false, code: 'NOT_FOUND', message: '房间不存在' };
+      const cap = getSendCapability(room);
+      if (!cap.supported) return { ...base, ok: false, code: 'UNSUPPORTED', message: cap.reason || '该平台暂不支持直接发送' };
+      if (cap.local) {
+        const r = this.handleConnectorEvent(room, {
+          type: 'danmaku',
+          content: text,
+          user: { id: 'self', name: '聚合台' },
+          ts: Date.now(),
+        });
+        if (r !== 'new') {
+          return { ...base, ok: false, code: 'DROPPED', message: '内容与 2.5 秒内的上一条相同，已被本地去重忽略' };
+        }
+        return { ...base, ok: true, local: true, message: '已回显到聚合台（本地房间，不会发送到外部平台）' };
+      }
+      try {
+        const res = await sendToRoom(room, text, { cookie: this.cookieForSend(room), log: this.log });
+        if (res && res.ok) return { ...base, ok: true, message: res.message || '已发送' };
+        return { ...base, ok: false, code: (res && res.code) || 'FAILED', message: (res && res.message) || '发送失败' };
+      } catch (err) {
+        return { ...base, ok: false, code: 'ERROR', message: err && err.message ? err.message : String(err) };
+      }
+    }));
+
+    const sent = results.filter((r) => r.ok).length;
+    const failed = results.length - sent;
+    const brief = Array.from(text).slice(0, 24).join('');
+    this.log('info', `发送弹幕「${brief}${Array.from(text).length > 24 ? '…' : ''}」：成功 ${sent} / 失败 ${failed}`);
+    return { ok: failed === 0, text, total: results.length, sent, failed, results };
+  }
+
   /* ---------------- 广播 ---------------- */
 
   broadcastRoom(room) {
@@ -412,6 +482,8 @@ class Hub {
       modes: MODES,
       settings: this.getSettings(),
       accounts: this.listAccounts(),
+      sendCapabilities: SEND_CAPABILITIES,
+      sendLimit: MAX_SEND_TEXT,
     };
   }
 

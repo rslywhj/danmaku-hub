@@ -27,6 +27,7 @@
     <symbol id="i-external" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5H5V6h5"/></symbol>
     <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.2 0 2-.8 2-1.8 0-1.4-1-1.7-1-2.7 0-.9.7-1.5 1.6-1.5H16a5 5 0 0 0 5-5c0-3.9-4-7-9-7z"/><circle cx="7.5" cy="11" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="9.5" r="1"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/></symbol>
   </svg>
 
   <div class="app">
@@ -52,6 +53,7 @@
         <button class="btn ghost" id="btnClear" title="清空当前列表"><svg><use href="#i-eraser"/></svg><span>清屏</span></button>
         <button class="btn ghost" id="btnExport" title="导出当前会话数据"><svg><use href="#i-download"/></svg><span>导出</span></button>
         <button class="btn ghost" id="btnStyle" title="自定义 OBS 浮层样式与平台别名"><svg><use href="#i-palette"/></svg><span>浮层样式</span></button>
+        <button class="btn ghost" id="btnSend" title="同时向多个平台房间发送弹幕"><svg><use href="#i-send"/></svg><span>发送弹幕</span></button>
         <button class="btn primary" id="btnOverlay" title="在新窗口打开 OBS 透明浮层"><svg><use href="#i-monitor"/></svg><span>OBS 浮层</span></button>
       </div>
     </header>
@@ -297,6 +299,47 @@
         <span class="foot-spacer"></span>
         <button class="btn ghost" id="styleCancel">取消</button>
         <button class="btn primary" id="styleSave"><span>保存并应用</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 跨平台发送弹幕弹窗 -->
+  <div class="modal-backdrop hidden" id="sendModal">
+    <div class="modal send-modal" role="dialog" aria-modal="true" aria-labelledby="sendTitle">
+      <div class="modal-head">
+        <div>
+          <h2 id="sendTitle">跨平台发送弹幕</h2>
+          <p>一条内容同时发送到多个平台的直播间，使用各平台已保存的登录态</p>
+        </div>
+        <button class="icon-btn" id="sendClose" title="关闭"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <div class="modal-body send-body">
+        <div class="field">
+          <div class="send-label-row">
+            <label class="field-label" for="sendText">弹幕内容</label>
+            <span class="send-counter" id="sendCount">0 / 200</span>
+          </div>
+          <textarea id="sendText" class="send-textarea" rows="3" maxlength="200" placeholder="输入要发送的弹幕内容，例如：感谢关注，今晚 8 点抽奖～"></textarea>
+          <p class="field-hint">换行会自动转为空格；B 站单条最多 20 个字符，超过时仅 B 站房间会发送失败；相同内容 2.5 秒内重复回显会被本地去重。</p>
+        </div>
+        <div class="field">
+          <div class="send-label-row">
+            <span class="field-label">发送目标 <em id="sendTargetCount">已选 0 个</em></span>
+            <span class="send-quick">
+              <button type="button" class="link-btn" id="sendSelectAll">全选可用</button>
+              <button type="button" class="link-btn" id="sendSelectLive">仅选在线</button>
+              <button type="button" class="link-btn" id="sendClearSel">清空</button>
+            </span>
+          </div>
+          <div class="send-targets" id="sendTargets"></div>
+          <p class="field-hint" id="sendTargetHint"></p>
+        </div>
+        <div class="send-results hidden" id="sendResults"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="foot-spacer"></span>
+        <button class="btn ghost" id="sendCancel">取消</button>
+        <button class="btn primary" id="sendSubmit" disabled><svg><use href="#i-send"/></svg><span>发送</span></button>
       </div>
     </div>
   </div>

@@ -57,6 +57,11 @@
   - 也可随时手动粘贴 Cookie（B 站 / 快手 / 小红书会先校验有效性再保存），统一在房间间复用，不再需要每个房间重复粘贴；
   - 登录态仅保存在本机 `data/accounts.json`，任何接口都只返回脱敏后的昵称/头像/状态，不回传凭据；浏览器登录的本地配置目录位于 `data/browser-profiles/`；
   - 抖音连接时自动获取 ttwid 并在每次重连时自动更换，无需登录即可使用；快手无需登录也能通过匿名评论流看弹幕。
+- **跨平台同时发送弹幕**：看板顶栏「发送弹幕」打开弹窗，输入一条内容、勾选多个已添加的房间，一次 `POST /api/send` 并行发到所有目标并逐行返回结果：
+  - **真实发送**（需先在账号区登录对应平台，或给房间单独填 Cookie）：**B 站**（`/msg/send` 表单，需 `SESSDATA` + `bili_jct`，短号自动换真实房号，单条 ≤ 20 字）、**斗鱼**（`wsproxy.douyu.com` 网页网关，STT `loginreq`（带 `vk` 签名）→ `joingroup` → `chatmessage` → `chatres` 回执，最多 40 字）、**快手**（直播间页取 `liveStreamId` 后 `live_graphql` 的 `SendLiveComment`，最多 40 字）；
+  - **本地回显**：`demo` 模拟房间与 `bridge` 外部推流房间不经过任何外部接口，直接把内容写进聚合台事件流并广播（看板与浮层立即可见，适合彩排 / 测试弹幕样式）；
+  - **明确不支持的平台**：抖音、虎牙、小红书、视频号以及 `app` 旁听房间在弹窗中标记「暂不支持」并可一键「打开直播间」，接口返回对应原因（如设备指纹 / 签名风控、无可用的网页发送接口），**不做假成功**；
+  - 弹窗里标注每个房间的「在线 / 离线」「可发送 / 需登录 / 本地回显 / 暂不支持」，支持「全选可用」「仅选在线」「清空」，记住上次勾选；文本清洗（换行 / 制表转空格、压缩连续空白、按码点截断 200 字），选中真实 B 站房间且超过 20 字时会提前提示「仅 B 站会失败」；同一内容 2.5 秒内重复回显会被本地去重并在结果里标记 `DROPPED`；单次最多 50 个目标；`Ctrl/Cmd + Enter` 可直接发送。
 - **可靠性**：连接失败分类处理（致命错误直接提示、可恢复错误指数退避重连最多 4 次）、房间配置持久化、启动自动恢复上次连接、事件环形缓冲（4000 条）+ 短窗口去重（连击礼物按批次合并计数）、单房间单次推流上限保护、静态资源路径穿越防护、前端全部使用 `textContent` 渲染防 XSS。
 - **会话导出**：一键导出当前房间、统计与事件为 JSON。
 
@@ -105,6 +110,17 @@ AccountStore（data/accounts.json，权限 0600）
                        每 6 小时检查；需要刷新才调用，失败静默保留旧 Cookie
 ```
 
+跨平台发送子系统（`src/core/sender.js`）：
+
+```
+Hub.sendDanmaku（POST /api/send：一条内容 → 多个目标并行，汇总为逐目标结果）
+  ├─ 本地房间（demo / bridge） → 本地回显：写入事件流并 WS 广播（仅看板与浮层可见）
+  ├─ 真实房间 bilibili → POST api.live.bilibili.com/msg/send（SESSDATA + bili_jct；短号先换真实房号；≤20 字）
+  ├─ 真实房间 douyu    → wss://wsproxy.douyu.com（STT loginreq(vk) → joingroup → chatmessage → chatres=391）
+  ├─ 真实房间 kuaishou → 直播间页取 liveStreamId → POST live_graphql（SendLiveComment）
+  └─ 其他平台 / APP 旁听房间 → UNSUPPORTED + 原因（前端展示「暂不支持」与「打开直播间」）
+```
+
 目录结构：
 
 ```
@@ -119,6 +135,7 @@ danmaku-hub/
 │  │  ├─ overlay.js           浮层样式/扩展项/平台别名的默认值与归一化
 │  │  ├─ room.js              房间状态机、事件规范化、重连策略
 │  │  ├─ hub.js               房间/连接/推流/广播/配置持久化
+│  │  ├─ sender.js            跨平台发送弹幕（B 站 / 斗鱼 / 快手真实发送 + 平台能力表）
 │  │  ├─ bilibili-auth.js     B 站扫码登录、Cookie 校验与续期协议
 │  │  ├─ xiaohongshu-auth.js  小红书 edith 会话（游客激活 / 令牌 / 用户信息）
 │  │  ├─ browser.js           本机 Chrome / Edge 探测、启动与 CDP 客户端
@@ -143,7 +160,7 @@ danmaku-hub/
 ├─ public/
 │  ├─ index.html  overlay.html
 │  └─ assets/ app.css app.js overlay.css overlay.js vendor/qrcode.js（MIT）
-├─ test/run-tests.js          41 项单元 + 端到端测试
+├─ test/run-tests.js          46 项单元 + 端到端测试
 ├─ .github/workflows/         CI（双平台测试）与 Release（构建 Windows exe 并发布）
 ├─ dist/                      构建产物（已忽略）：danmaku-hub.exe
 ├─ data/config.json           运行时生成：房间配置与推流令牌
@@ -346,9 +363,9 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/state` | 快照：房间、最近 160 条事件、完整统计、平台与接入方式、脱敏登录态 |
+| GET | `/api/state` | 快照：房间、最近 160 条事件、完整统计、平台与接入方式、脱敏登录态，以及发送能力表 `sendCapabilities` 与内容上限 `sendLimit`（200） |
 | GET | `/api/events?limit=200` | 最近事件与统计 |
-| GET | `/api/platforms` | 平台与模式列表 |
+| GET | `/api/platforms` | 平台与模式列表，每个平台附带 `send` 字段（是否支持发送、字数上限、限制说明 / 不支持原因） |
 | GET | `/api/settings` | 全局设置：浮层配置、平台别名，以及主题/类型/扩展项的可选项元数据 |
 | PUT · PATCH | `/api/settings` | 更新全局设置，可只传部分字段（如 `{overlay:{theme:"neon"}}` 或 `{platformAliases:{douyin:"抖音直播"}}`），保存后通过 WS 广播 `settings` |
 | GET | `/api/accounts` | 各平台登录态（脱敏视图）与各平台浏览器登录状态 `browserLogin` |
@@ -366,16 +383,35 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 | PATCH | `/api/rooms/:key` | 修改备注名 |
 | DELETE | `/api/rooms/:key` | 移除房间 |
 | POST | `/api/ingest` | 外部推流写入（见上节） |
+| POST | `/api/send` | 跨平台发送弹幕：`{text, targets:["bilibili:10001","douyin:dy-888"]}`，或 `{text, all:true}`（所有可发送房间）；`text` 清洗后为空 400、目标为空 400、超过 50 个目标 400；其余情况一律 200 并逐个返回结果（见下） |
 | POST | `/api/events/clear` | 清空服务端事件缓冲 |
 | WS | `/ws` | 实时通道：`snapshot / event / room / roomRemoved / stats / settings / accounts / cleared`；支持 `{type:"ping"}` |
 
 房间状态：`idle` 未连接、`connecting` 连接中、`live` 已连接、`reconnecting` 重连中、`error` 异常。
 
+`POST /api/send` 返回示例（一条内容同时发到本地模拟房与一个真实平台）：
+
+```json
+{
+  "ok": false,
+  "text": "感谢关注，今晚 8 点抽奖～",
+  "total": 2,
+  "sent": 1,
+  "failed": 1,
+  "results": [
+    { "key": "bilibili:10001", "platform": "bilibili", "roomId": "10001", "label": "测试B站房", "ok": true, "local": true, "message": "已回显到聚合台（本地房间，不会发送到外部平台）" },
+    { "key": "bilibili:1846968", "platform": "bilibili", "roomId": "1846968", "label": "B站真实房", "ok": false, "code": "NO_LOGIN", "message": "B 站未登录或登录态不完整（缺少 SESSDATA / bili_jct），请先在账号页扫码登录或从直播姬导入" }
+  ]
+}
+```
+
+失败码 `code`：`NOT_FOUND`（房间不存在）、`UNSUPPORTED`（平台/APP 旁听房间不支持发送）、`DROPPED`（本地回显被 2.5 秒同内容去重忽略）、`NO_LOGIN`（未登录或登录态过期）、`TOO_LONG`（超过该平台字数上限，如 B 站 20 字）、`BAD_ROOM`（房间号格式不符）、`NOT_LIVE`（直播间未开播）、`RISK`（平台风控验证）、`PLATFORM`（平台业务拒绝，`message` 为可读原因，B 站附带 `platformCode`）、`NETWORK` / `TIMEOUT` / `HTTP`（网络、超时或响应异常）。房间发送优先使用该房间自己保存的 Cookie（`options.cookie`，创建房间时传入的真实模式 Cookie 会转存到登录态仓库复用），否则使用账号区该平台的登录态。
+
 ---
 
 ## 八、测试
 
-`npm test` 共 41 项，全部通过：
+`npm test` 共 46 项，全部通过：
 
 - 单元：
   - B 站协议包明文编解码、zlib/brotli 压缩多包粘连解码、6 类 B 站命令映射、WBI 签名（mixin key / 参数排序与过滤 / `w_rid` 计算）；
@@ -397,13 +433,15 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
   - BrowserLoginManager（注入假浏览器与假 CDP 客户端）：打开原平台登录页、Cookie 未就绪保持等待、就绪后提取 Cookie 回调并关闭浏览器、取消、超时、不支持平台与无浏览器报错；
   - APP 桥接（`app-bridge.js`）：DevTools 探测与目标解析（过滤 Service Worker / 无调试地址）、`buildCookieHeader` 域名过滤与同名去重、安装路径候选（环境变量优先、`Program Files` / `Program Files (x86)`、版本子目录）与 `findAppExe`、`ensureAppDebugPort` 三种路径（端口已开 / 自动拉起 / 超时报错）、`AppSession` 的 `Network.enable` 与 base64 二进制帧 / utf8 帧派发、`extractAppCookies` 成功与「未登录」错误；
   - APP 旁听帧解码：抖音 gzip `PushFrame`（弹幕 / 礼物）与快手 `SCWebFeedPush` 复用现有解码器并映射为统一事件；
-  - AccountStore：从 APP 导入登录态（`source: "app"`）持久化、脱敏视图与重新加载恢复。
+  - AccountStore：从 APP 导入登录态（`source: "app"`）持久化、脱敏视图与重新加载恢复；
+  - 跨平台发送：文本清洗（换行/制表转空格、压缩空白、按码点截断 200 字不切坏 emoji）、Cookie 解析、平台发送能力表覆盖全部平台且不支持项均带原因；B 站发送表单构造、短号换真实房号、错误码映射（`-352` 风控等）与 mock 发送（成功 / 未登录 / 超 20 字 / 非数字房号 / 平台拒绝 / 网络异常）；斗鱼 STT 转义与还原、登录包字段与 `vk = md5(rt+salt+devid)` 签名、进房包、弹幕包（反斜杠转全角、`@`/`/` 转义）及未登录 / 房号校验；快手 `SendLiveComment` 返回映射（成功 / 401 / 109 未登录 / 400002 风控 / `errors[]` / 空结果 / 非 JSON）与 mock 发送流程（直播间页取 `liveStreamId`、`kww` 头、未开播 `NOT_LIVE`、页面 404）。
 - 端到端（临时端口 + 临时数据目录）：
   - 健康检查与初始快照；
   - WebSocket 握手、快照、`room/event/stats` 增量推送；
   - 模拟房间自动进入 `live` 并持续产出事件；
   - bridge 房间创建、批量推流、重复事件跳过、404/409/400 校验；
   - 礼物连击合并：同一 `comboId` 依次递增 1→2→3 只保留一条事件，重复累计值忽略，礼物金额按最终连击数统计，WS 广播 `update: true` 的递增数量并沿用同一事件 id；
+  - 跨平台发送弹幕：快照与 `/api/platforms` 携带发送能力；空内容 / 空目标 / 超过 50 个目标返回 400；一条内容同时发到 `demo` 与 `bridge` 两个本地房间，逐目标结果标记 `local`，WS 实时广播与 `/api/events` 均能查到两条同内容事件（作者「聚合台」）；2.5 秒内重复发送返回 `DROPPED`；不存在的房间返回 `NOT_FOUND`；APP 旁听房间返回 `UNSUPPORTED` 并说明原因；`all: true` 只选中可发送房间；
   - 断开后停止产出、重连恢复、移除房间写回配置；
   - 全局设置：浮层样式与扩展项持久化、别名归一化、快照携带、WS 广播；
   - B 站真实连接错误路径（非数字房间号、不存在房间/风控提示）、平台不支持的模式校验；
@@ -436,6 +474,10 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 | --- | --- |
 | ![添加直播源](docs/screenshots/modal.png) | ![外部推流提示](docs/screenshots/modal-bridge.png) |
 
+| 跨平台发送弹幕（一条内容勾选多个房间，标注在线 / 本地回显 / 需登录 / 暂不支持） | 发送结果逐房间回执（成功 2、失败 2，失败给出具体原因） |
+| --- | --- |
+| ![跨平台发送](docs/screenshots/send-modal.png) | ![发送结果](docs/screenshots/send-results.png) |
+
 | B 站扫码登录（自动保存登录态并定时续期） | 多平台登录区（扫码登录 / 浏览器登录 / 从直播姬导入 / 手动 Cookie） |
 | --- | --- |
 | ![扫码登录](docs/screenshots/login-qr.png) | ![B 站登录区](docs/screenshots/login-bilibili.png) |
@@ -459,6 +501,7 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 - 真实连接协议（抖音 X-Bogus、虎牙 Tars、斗鱼 STT、快手 protobuf、小红书 RWP 与 edith 签名、B 站弹幕与 Cookie 续期）均来自对各平台 Web 端公开行为的逆向整理，非官方开放接口，平台随时可能调整；如遇握手被拒或字段变化，请优先使用 `bridge` 外部推流。
 - **小红书风控**：游客会话激活（`login/activate`）与令牌接口带 IP / 环境风控，部分网络会直接返回 `code=-1` 或跳转「当前网络存在风险（300012）」；此时连接器会提示更换网络，或在弹窗中「浏览器登录」小红书后带着登录态 Cookie 重连。游客/登录态令牌均按半寿期缓存并自动重取。
 - **快手通道差异**：匿名只能走移动端评论流（弹幕 + 在线人数，约 3 秒一轮），点赞 / 礼物 / 分享需要在弹窗中登录快手（登录态下走 WebSocket 通道，`websocketinfo` 换取 token）；匿名通道下礼物名称只能显示为 `快手礼物#<id>`。
+- **跨平台发送弹幕的边界**：真实发送只接入了 **B 站 / 斗鱼 / 快手**，且都依赖已登录的网页账号（Cookie 过期或触发风控时会返回 `NO_LOGIN` / `RISK` / `PLATFORM` 并给出原因）；B 站单条上限 20 字、斗鱼 / 快手 40 字，发送频率受平台限制（`10030` / `10031` 等限流码会原样提示），直播未开播、被禁言或需要验证码时会失败。**抖音、虎牙、小红书、视频号** 网页端发送受设备指纹（`a_bogus`、`__NS_hxfalcon`）、登录态 RPC 或根本没有网页发送接口限制，本工具明确标记不支持、不做假成功。**B 站的发送接口已用真实登录态实测通过**（对未开播房间也返回 `code: 0`）；**斗鱼（wsproxy 网关 + vk 签名）与快手（网页 GraphQL `SendLiveComment`）的发送实现来自对公开协议资料的整理，尚未用真实账号抓包实测**，若平台调整协议或拦截，请在对应直播间手动发送，或改用 `bridge` + 平台官方工具；`demo` / `bridge` 房间的「本地回显」只进聚合台，不会发到任何外部平台。发送入口没有鉴权，默认仅监听 `127.0.0.1`，不要直接暴露到公网。
 - **视频号（实验性）**：依赖本机 Chrome / Edge 与「视频号助手」登录态，只能在账号正在开播时采集，且采集的是账号维度的直播消息（房间号仅用于区分）；建议专用小号并保持登录。弹幕延迟取决于管理页自身轮询频率。无浏览器环境会直接报错提示。
 - **APP 旁听 / 从 APP 导入（实验性）**：直播伴侣类 APP 没有官方本地弹幕接口，本工具走的是「Chromium / Electron 调试端口 + CDP」旁听思路——只监听 `127.0.0.1` 上的调试端口、不修改任何 APP 文件、不关闭 APP；副作用是连接时该 APP 会以带 `--remote-debugging-port` 参数启动（若它已在运行且没带调试端口，需先完全退出，或在 APP 启动参数里自带该参数）。直播伴侣是单实例应用，若你不想让本工具拉起它，可自行带调试参数启动后把房间 `options.autoLaunch` 设为 `false`。各平台安装路径 / 可执行文件名（如抖音 `StreamingTool.exe` / `webcast_mate.exe`）为常见候选，找不到时请用 `options.appExe` 或环境变量 `DANMAKU_DOUYIN_APP_EXE` / `DANMAKU_KUAISHOU_APP_EXE` 显式指定；抖音直播伴侣 / 快手直播伴侣的真实 APP 旁听需在本机安装后实测（本仓库已用无头 Chrome 端到端验证过完整 CDP 二进制帧旁听链路）。哔哩哔哩直播姬的弹幕由原生进程直接接收、日志中也没有弹幕正文，**无法旁听**，仅支持「从直播姬导入」登录态后走 `real` 真实连接；从 APP 导入的登录态（`source: "app"`）不会自动续期，失效后重新导入。
 - **浏览器登录**：会真实启动一个本机 Chrome / Edge 窗口（独立配置目录 `data/browser-profiles/<platform>`，保留在该目录的登录态请按账号凭据同等对待，已在 `.gitignore` 中随 `data/` 排除）。取消登录或关闭弹窗会关闭该窗口；若你手动关闭了窗口，登录会在下一次轮询时以「登录窗口已关闭」结束。B 站浏览器登录不会拿到 `refresh_token`（仅扫码登录支持自动续期）。

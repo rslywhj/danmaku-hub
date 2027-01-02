@@ -31,6 +31,18 @@
     { id: 'danmaku', name: '弹幕' }, { id: 'gift', name: '礼物' }, { id: 'superchat', name: '醒目留言' },
     { id: 'enter', name: '进场' }, { id: 'follow', name: '关注' }, { id: 'like', name: '点赞' }, { id: 'share', name: '分享' },
   ];
+  // 跨平台发送能力兜底（快照会带服务端权威版本）
+  const FALLBACK_SEND_CAPS = {
+    bilibili: { supported: true, requireLogin: true, maxLength: 20, note: '需要已登录的 B 站账号；单条最多 20 个字符' },
+    douyu: { supported: true, requireLogin: true, maxLength: 40, note: '需要已登录的斗鱼网页账号' },
+    kuaishou: { supported: true, requireLogin: true, maxLength: 40, note: '需要已登录的快手网页账号' },
+    douyin: { supported: false, reason: '抖音网页端发送受设备指纹与签名风控限制，暂不支持直接发送，请在抖音直播间内手动发送' },
+    huya: { supported: false, reason: '虎牙发送弹幕走登录态 RPC，协议未公开且易变，暂不支持直接发送，请在虎牙直播间内手动发送' },
+    xiaohongshu: { supported: false, reason: '小红书发送弹幕需要额外签名接口，暂不支持直接发送，请在小红书直播间内手动发送' },
+    weixin: { supported: false, reason: '视频号没有可用的网页端发送接口，暂不支持直接发送' },
+    bridge: { supported: false, reason: '自定义接入房间只接受外部推流' },
+  };
+  const SEND_SELECT_KEY = 'danmakuHub.sendTargets';
 
   function esc(value) {
     return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
@@ -84,6 +96,8 @@
     styleDraft: null,
     previewReady: false,
     chartRaf: 0,
+    sendCaps: FALLBACK_SEND_CAPS,
+    send: { selected: new Set(), sending: false },
   };
 
   const els = {};
@@ -180,6 +194,7 @@
         state.rooms.delete(msg.key);
         renderRoomList(true);
         renderChips();
+        refreshSendModalIfOpen();
         break;
       case 'stats': applyStats(msg.stats); break;
       case 'settings':
@@ -192,6 +207,7 @@
         break;
       case 'accounts':
         state.accounts = msg.accounts || {};
+        refreshSendModalIfOpen();
         if (!els.addModal || els.addModal.classList.contains('hidden')) break;
         renderAccountBox();
         break;
@@ -206,6 +222,7 @@
     for (const p of snap.platforms || []) state.platforms.set(p.id, p);
     state.modes = snap.modes || {};
     state.accounts = snap.accounts || {};
+    state.sendCaps = snap.sendCapabilities || FALLBACK_SEND_CAPS;
     if (snap.settings) applySettingsLocal(snap.settings);
     state.events = Array.isArray(snap.events) ? snap.events.slice() : [];
     state.stats = snap.stats || null;
@@ -216,6 +233,7 @@
     renderMetrics();
     renderInsights();
     renderChart();
+    refreshSendModalIfOpen();
   }
 
   function mergeStatsIntoRooms(stats) {
@@ -254,6 +272,7 @@
     if (!prev) {
       renderRoomList(true);
       renderChips();
+      refreshSendModalIfOpen();
       return;
     }
     // 状态变化时立即刷新；仅统计数字变化交给 updateRoomNumbers
@@ -1419,6 +1438,196 @@ Content-Type: application/json
     }
   }
 
+  /* ---------------- 跨平台发送弹幕 ---------------- */
+
+  function sendCapFor(room) {
+    if (!room) return { supported: false, reason: '房间不存在' };
+    if (room.mode === 'demo' || room.mode === 'bridge') {
+      return { supported: true, local: true, note: '本地回显：仅显示在聚合台看板与浮层，不会发送到外部平台' };
+    }
+    if (room.mode === 'app') {
+      return { supported: false, reason: 'APP 旁听房间不支持发送（房间号可能是任意标识），请添加该平台的「真实连接」房间后发送' };
+    }
+    return state.sendCaps[room.platform] || { supported: false, reason: '该平台暂不支持直接发送' };
+  }
+
+  function roomDisplayName(room) {
+    const pf = platformOf(room.platform);
+    return room.label || `${pf.name} · ${room.roomId}`;
+  }
+
+  function roomOpenUrl(room) {
+    const id = encodeURIComponent(room.roomId || '');
+    switch (room.platform) {
+      case 'bilibili': return `https://live.bilibili.com/${id}`;
+      case 'douyin': return `https://live.douyin.com/${id}`;
+      case 'huya': return `https://www.huya.com/${id}`;
+      case 'douyu': return `https://www.douyu.com/${id}`;
+      case 'kuaishou': return `https://live.kuaishou.com/u/${id}`;
+      case 'xiaohongshu': return `https://www.xiaohongshu.com/livestream/${id}`;
+      case 'weixin': return 'https://channels.weixin.qq.com/platform/live/liveBuild';
+      default: return '';
+    }
+  }
+
+  function loadSendSelection() {
+    try {
+      const arr = JSON.parse(localStorage.getItem(SEND_SELECT_KEY) || 'null');
+      return Array.isArray(arr) ? arr.map(String) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveSendSelection() {
+    try { localStorage.setItem(SEND_SELECT_KEY, JSON.stringify(Array.from(state.send.selected))); } catch (_) { /* 忽略 */ }
+  }
+
+  function refreshSendModalIfOpen() {
+    if (!els.sendModal || els.sendModal.classList.contains('hidden')) return;
+    if (state.send.sending) return;
+    renderSendTargets();
+    updateSendSubmit();
+  }
+
+  function openSendModal() {
+    if (!els.sendModal) return;
+    const sendable = Array.from(state.rooms.values()).filter((r) => sendCapFor(r).supported).map((r) => r.key);
+    const saved = loadSendSelection();
+    let selected = null;
+    if (saved && saved.length) selected = saved.filter((k) => sendable.includes(k));
+    if (!selected || !selected.length) selected = sendable;
+    state.send.selected = new Set(selected);
+    els.sendResults.classList.add('hidden');
+    els.sendResults.innerHTML = '';
+    renderSendTargets();
+    els.sendModal.classList.remove('hidden');
+    setTimeout(() => { if (els.sendText) els.sendText.focus(); }, 30);
+  }
+
+  function closeSendModal() {
+    if (state.send.sending) return;
+    els.sendModal.classList.add('hidden');
+  }
+
+  function renderSendTargets() {
+    if (!els.sendTargets) return;
+    const rooms = Array.from(state.rooms.values()).sort((a, b) => {
+      const na = platformOf(a.platform).name;
+      const nb = platformOf(b.platform).name;
+      return na === nb ? String(a.roomId).localeCompare(String(b.roomId)) : na.localeCompare(nb, 'zh-CN');
+    });
+    if (!rooms.length) {
+      els.sendTargets.innerHTML = '<div class="send-empty">还没有直播源，请先在左侧添加房间</div>';
+      els.sendTargetHint.textContent = '';
+      updateSendSubmit();
+      return;
+    }
+    let sendableCount = 0;
+    let unsupportedCount = 0;
+    els.sendTargets.innerHTML = rooms.map((room, idx) => {
+      const pf = platformOf(room.platform);
+      const cap = sendCapFor(room);
+      const okCap = Boolean(cap.supported);
+      const checked = okCap && state.send.selected.has(room.key);
+      if (okCap) sendableCount++; else unsupportedCount++;
+      const acct = state.accounts && state.accounts[room.platform];
+      const loggedIn = Boolean(acct && acct.loggedIn);
+      let tag;
+      if (okCap && cap.local) tag = '<span class="st-tag local">本地回显</span>';
+      else if (okCap) tag = `<span class="st-tag ${loggedIn ? 'ok' : 'warn'}">${loggedIn ? '可发送' : '需登录'}</span>`;
+      else tag = '<span class="st-tag off">暂不支持</span>';
+      const live = room.status === 'live';
+      const stateText = live ? '在线' : (room.status === 'connecting' || room.status === 'reconnecting' ? '连接中' : '离线');
+      const url = okCap ? '' : roomOpenUrl(room);
+      const tip = okCap ? (cap.note || '') : (cap.reason || '');
+      const inputId = `sendCb${idx}`;
+      return `<div class="send-target ${checked ? 'checked' : ''} ${okCap ? '' : 'disabled'}" data-key="${esc(room.key)}" style="--pc:${esc(pf.color)}" title="${esc(tip)}">
+        <input type="checkbox" id="${inputId}" data-target="${esc(room.key)}" ${checked ? 'checked' : ''} ${okCap ? '' : 'disabled'} />
+        <label class="st-label" for="${inputId}">
+          <span class="p-badge">${esc(pf.abbr)}</span>
+          <span class="st-main"><b>${esc(roomDisplayName(room))}</b><em>${esc(pf.name)} · ${esc(room.roomId)}</em></span>
+        </label>
+        <span class="st-tags">
+          <span class="st-dot ${live ? 'live' : ''}"></span>
+          <span class="st-tag">${stateText}</span>
+          ${tag}
+          ${url ? `<a class="st-open" href="${esc(url)}" target="_blank" rel="noopener">打开直播间</a>` : ''}
+        </span>
+      </div>`;
+    }).join('');
+    els.sendTargetHint.textContent = `可发送 ${sendableCount} 个房间${unsupportedCount ? `；另有 ${unsupportedCount} 个房间所在平台暂不支持直接发送（悬停可看原因）` : ''}。勾选后将在各平台同时发送。`;
+    updateSendSubmit();
+  }
+
+  function updateSendSubmit() {
+    if (!els.sendSubmit) return;
+    const raw = els.sendText ? els.sendText.value : '';
+    const len = Array.from(raw).length;
+    const trimmed = raw.trim();
+    const n = state.send.selected ? state.send.selected.size : 0;
+    if (els.sendCount) {
+      let hasBili = false;
+      for (const key of state.send.selected || []) {
+        const r = state.rooms.get(key);
+        if (r && r.platform === 'bilibili' && r.mode === 'real') { hasBili = true; break; }
+      }
+      const over = hasBili && len > 20;
+      els.sendCount.textContent = over ? `${len} / 200 · 超出 B 站 20 字上限（仅 B 站会失败）` : `${len} / 200`;
+      els.sendCount.classList.toggle('warn', over);
+    }
+    if (els.sendTargetCount) els.sendTargetCount.textContent = `已选 ${n} 个`;
+    const busy = state.send.sending;
+    els.sendSubmit.disabled = busy || !trimmed || n === 0;
+    const label = els.sendSubmit.querySelector('span');
+    if (label) label.textContent = busy ? '发送中…' : `发送到 ${n} 个房间`;
+  }
+
+  function renderSendResults(data) {
+    if (!els.sendResults) return;
+    const results = Array.isArray(data.results) ? data.results : [];
+    const allOk = data.failed === 0;
+    els.sendResults.classList.remove('hidden');
+    els.sendResults.innerHTML = `
+      <div class="send-results-head ${allOk ? 'ok' : 'warn'}">${allOk ? `全部发送成功（${data.sent || 0} / ${data.total || results.length}）` : `发送完成：成功 ${data.sent || 0}，失败 ${data.failed || 0}`}</div>
+      ${results.map((r) => {
+        const room = state.rooms.get(r.key);
+        const name = room ? roomDisplayName(room) : (r.label || r.key);
+        return `<div class="sr-row ${r.ok ? 'ok' : 'fail'}"><i class="sr-icon">${r.ok ? '✓' : '✕'}</i><div><b>${esc(name)}</b><span>${esc(r.message || (r.ok ? '已发送' : '发送失败'))}</span></div></div>`;
+      }).join('')}`;
+  }
+
+  async function submitSend() {
+    if (state.send.sending) return;
+    const raw = els.sendText ? els.sendText.value : '';
+    const text = raw.trim();
+    const targets = Array.from(state.send.selected || []);
+    if (!text) { toast('请输入要发送的弹幕内容', 'err'); return; }
+    if (!targets.length) { toast('请至少选择一个发送目标', 'err'); return; }
+    state.send.sending = true;
+    updateSendSubmit();
+    try {
+      const res = await fetch('/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, targets }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `发送失败（HTTP ${res.status}）`);
+      renderSendResults(data);
+      if (data.failed) toast(`已发送 ${data.sent || 0} 个，失败 ${data.failed} 个`, data.sent ? '' : 'err');
+      else {
+        toast(`已发送到 ${data.sent} 个房间`, 'ok');
+        els.sendText.value = '';
+      }
+    } catch (err) {
+      toast(err.message || '发送失败', 'err');
+    } finally {
+      state.send.sending = false;
+      updateSendSubmit();
+    }
+  }
+
   /* ---------------- Toast / Export ---------------- */
 
   function toast(message, kind) {
@@ -1805,6 +2014,48 @@ Content-Type: application/json
 
   /* ---------------- Init ---------------- */
 
+  function bindSendEvents() {
+    if (!els.sendModal) return;
+    els.btnSend.addEventListener('click', openSendModal);
+    els.sendClose.addEventListener('click', closeSendModal);
+    els.sendCancel.addEventListener('click', closeSendModal);
+    els.sendModal.addEventListener('mousedown', (e) => { if (e.target === els.sendModal) closeSendModal(); });
+    els.sendText.addEventListener('input', updateSendSubmit);
+    els.sendText.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        submitSend();
+      }
+    });
+    els.sendSubmit.addEventListener('click', submitSend);
+
+    els.sendTargets.addEventListener('change', (e) => {
+      const cb = e.target.closest('input[data-target]');
+      if (!cb || cb.disabled) return;
+      const key = cb.dataset.target;
+      if (cb.checked) state.send.selected.add(key);
+      else state.send.selected.delete(key);
+      const row = cb.closest('.send-target');
+      if (row) row.classList.toggle('checked', cb.checked);
+      saveSendSelection();
+      updateSendSubmit();
+    });
+
+    const selectByFilter = (predicate) => {
+      const next = new Set();
+      for (const room of state.rooms.values()) {
+        if (!sendCapFor(room).supported) continue;
+        if (!predicate || predicate(room)) next.add(room.key);
+      }
+      state.send.selected = next;
+      saveSendSelection();
+      renderSendTargets();
+    };
+    els.sendSelectAll.addEventListener('click', () => selectByFilter(null));
+    els.sendSelectLive.addEventListener('click', () => selectByFilter((room) => room.status === 'live'));
+    els.sendClearSel.addEventListener('click', () => selectByFilter(() => false));
+  }
+
   function bindEvents() {
     els.btnAdd.addEventListener('click', openModal);
     els.modalClose.addEventListener('click', closeModal);
@@ -1902,12 +2153,13 @@ Content-Type: application/json
       }, 120);
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === '/' && els.addModal.classList.contains('hidden') && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+      if (e.key === '/' && els.addModal.classList.contains('hidden') && els.sendModal.classList.contains('hidden') && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
         e.preventDefault();
         els.searchInput.focus();
       }
       if (e.key === 'Escape') {
-        if (!els.styleModal.classList.contains('hidden')) closeStyleModal();
+        if (!els.sendModal.classList.contains('hidden')) closeSendModal();
+        else if (!els.styleModal.classList.contains('hidden')) closeStyleModal();
         else if (!els.addModal.classList.contains('hidden')) closeModal();
         else if (document.activeElement === els.searchInput) { els.searchInput.blur(); }
       }
@@ -1938,6 +2190,8 @@ Content-Type: application/json
     els.btnOverlay.addEventListener('click', () => {
       window.open('/overlay', '_blank', 'noopener');
     });
+
+    bindSendEvents();
 
     window.addEventListener('resize', renderChart);
     if (typeof ResizeObserver === 'function') {
@@ -2044,6 +2298,21 @@ Content-Type: application/json
     els.overlayPreview = $('#overlayPreview');
     els.overlayUrl = $('#overlayUrl');
     els.btnCopyUrl = $('#btnCopyUrl');
+
+    els.btnSend = $('#btnSend');
+    els.sendModal = $('#sendModal');
+    els.sendClose = $('#sendClose');
+    els.sendCancel = $('#sendCancel');
+    els.sendSubmit = $('#sendSubmit');
+    els.sendText = $('#sendText');
+    els.sendCount = $('#sendCount');
+    els.sendTargets = $('#sendTargets');
+    els.sendTargetHint = $('#sendTargetHint');
+    els.sendTargetCount = $('#sendTargetCount');
+    els.sendSelectAll = $('#sendSelectAll');
+    els.sendSelectLive = $('#sendSelectLive');
+    els.sendClearSel = $('#sendClearSel');
+    els.sendResults = $('#sendResults');
 
     bindEvents();
     bindStyleEvents();

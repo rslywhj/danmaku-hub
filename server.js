@@ -15,6 +15,7 @@ const { BrowserLoginManager } = require('./src/core/browser-login');
 const { APP_PRESETS, extractAppCookies } = require('./src/core/app-bridge');
 const { fetchKuaishouMe } = require('./src/core/browser-login');
 const biliAuth = require('./src/core/bilibili-auth');
+const { SEND_CAPABILITIES } = require('./src/core/sender');
 
 const PKG_INFO = require('./package.json');
 const VERSION = PKG_INFO.version || '1.0.0';
@@ -222,7 +223,7 @@ async function handleApi(req, res, url) {
 
     if (pathname === '/api/platforms' && method === 'GET') {
       return sendJson(res, 200, {
-        platforms: Object.values(PLATFORMS).map((p) => ({ ...p, modeInfo: p.modes.map((m) => MODES[m]) })),
+        platforms: Object.values(PLATFORMS).map((p) => ({ ...p, send: SEND_CAPABILITIES[p.id] || null, modeInfo: p.modes.map((m) => MODES[m]) })),
         modes: MODES,
       });
     }
@@ -348,6 +349,12 @@ async function handleApi(req, res, url) {
         const room = hub.updateRoom(key, body);
         return sendJson(res, 200, { room: room.toJSON() });
       }
+    }
+
+    if (pathname === '/api/send' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await hub.sendDanmaku(body);
+      return sendJson(res, 200, result);
     }
 
     if (pathname === '/api/ingest' && method === 'POST') {

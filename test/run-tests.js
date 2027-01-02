@@ -34,6 +34,7 @@ const wx = require('../src/connectors/weixin');
 const { BrowserLoginManager } = require('../src/core/browser-login');
 const appBridge = require('../src/core/app-bridge');
 const { AppConnector, decodeAppFrame } = require('../src/connectors/app');
+const sender = require('../src/core/sender');
 const http = require('http');
 
 let passed = 0;
@@ -1608,6 +1609,200 @@ async function main() {
     }
   });
 
+  await test('跨平台发送：文本清洗、Cookie 解析与平台能力', () => {
+    assert.strictEqual(sender.normalizeSendText('  a\r\n\tb   c  '), 'a b c');
+    assert.strictEqual(sender.normalizeSendText(null), '');
+    assert.strictEqual(sender.normalizeSendText('a\u0000b'), 'ab');
+    const long = '弹'.repeat(250);
+    assert.strictEqual(Array.from(sender.normalizeSendText(long)).length, sender.MAX_SEND_TEXT);
+    const cut = sender.normalizeSendText('😀'.repeat(210));
+    assert.strictEqual(Array.from(cut).length, 200, '按码点截断，不切断代理对');
+    assert.ok(!/\uFFFD/.test(cut));
+
+    assert.deepStrictEqual(sender.parseCookie('a=1; b=2=3; ;c=;d=x'), { a: '1', b: '2=3', c: '', d: 'x' });
+    assert.deepStrictEqual(sender.parseCookie(''), {});
+    assert.strictEqual(sender.parseCookie(undefined).a, undefined);
+
+    assert.strictEqual(sender.getSendCapability({ mode: 'demo', platform: 'bilibili' }).local, true);
+    assert.strictEqual(sender.getSendCapability({ mode: 'bridge', platform: 'douyin' }).supported, true);
+    assert.strictEqual(sender.getSendCapability({ mode: 'app', platform: 'douyin' }).supported, false);
+    assert.strictEqual(sender.getSendCapability({ mode: 'real', platform: 'bilibili' }).supported, true);
+    const dy = sender.getSendCapability({ mode: 'real', platform: 'douyin' });
+    assert.strictEqual(dy.supported, false);
+    assert.ok(dy.reason && dy.reason.length > 4);
+    assert.strictEqual(sender.getSendCapability(null).supported, false);
+    for (const p of Object.values(PLATFORMS)) {
+      const cap = sender.SEND_CAPABILITIES[p.id];
+      assert.ok(cap, `缺少平台 ${p.id} 的发送能力声明`);
+      if (!cap.supported) assert.ok(cap.reason, `${p.id} 不支持时应给出原因`);
+    }
+    assert.strictEqual(sender.getSendCapability({ mode: 'real', platform: 'bridge' }).supported, false);
+  });
+
+  await test('B 站发送：表单构造、错误映射与 mock 发送', async () => {
+    const form = sender.buildBilibiliSendForm({ content: '你好', roomId: 12345, csrf: 'csrf123', now: 1700000000000 });
+    assert.strictEqual(form.msg, '你好');
+    assert.strictEqual(form.csrf, 'csrf123');
+    assert.strictEqual(form.csrf_token, 'csrf123');
+    assert.strictEqual(form.roomid, '12345');
+    assert.strictEqual(form.rnd, '1700000000');
+    assert.strictEqual(form.dm_type, '0');
+    assert.strictEqual(form.color, '16777215');
+    assert.ok(sender.bilibiliSendError(-101).includes('登录'));
+    assert.ok(/风控/.test(sender.bilibiliSendError('-352', '拦截')));
+    assert.ok(sender.bilibiliSendError(99999, '未知').includes('code=99999'));
+
+    const room = { mode: 'real', platform: 'bilibili', roomId: '1846968', key: 'bilibili:1846968' };
+    const noLogin = await sender.sendBilibili({ room, content: 'x', cookie: 'foo=1' });
+    assert.strictEqual(noLogin.ok, false);
+    assert.strictEqual(noLogin.code, 'NO_LOGIN');
+
+    const tooLong = await sender.sendBilibili({ room, content: 'a'.repeat(21), cookie: 'SESSDATA=1; bili_jct=2' });
+    assert.strictEqual(tooLong.code, 'TOO_LONG');
+
+    const badRoom = await sender.sendBilibili({ room: { ...room, roomId: 'abc' }, content: 'hi', cookie: 'SESSDATA=1; bili_jct=2' });
+    assert.strictEqual(badRoom.code, 'BAD_ROOM');
+
+    const calls = [];
+    let sentCode = 0;
+    let sentMsg = '';
+    const fetchImpl = mockFetch([
+      ['Room/get_info', (url) => { calls.push(url); return mockResponse({ json: { code: 0, data: { room_id: 22222 } } }); }],
+      ['msg/send', (url, opts) => {
+        calls.push(opts);
+        return mockResponse({ text: JSON.stringify({ code: sentCode, msg: sentMsg }) });
+      }],
+    ]);
+    const good = await sender.sendBilibili({ room, content: '晚上好', cookie: 'SESSDATA=abc; bili_jct=csrf9', fetchImpl, now: 1700000000000 });
+    assert.strictEqual(good.ok, true);
+    const sendOpts = calls.find((c) => c && c.method === 'POST');
+    assert.ok(sendOpts, '应调用 msg/send');
+    assert.strictEqual(sendOpts.headers.Referer, 'https://live.bilibili.com/22222');
+    assert.strictEqual(sendOpts.headers.Origin, 'https://live.bilibili.com');
+    assert.ok(String(sendOpts.headers.Cookie).includes('SESSDATA=abc'));
+    const body = new URLSearchParams(sendOpts.body);
+    assert.strictEqual(body.get('msg'), '晚上好');
+    assert.strictEqual(body.get('roomid'), '22222', '短号应转换为真实房间号');
+    assert.strictEqual(body.get('csrf'), 'csrf9');
+    assert.strictEqual(body.get('csrf_token'), 'csrf9');
+
+    sentCode = -352;
+    sentMsg = '风控拦截';
+    const risk = await sender.sendBilibili({ room, content: '另一条', cookie: 'SESSDATA=abc; bili_jct=csrf9', fetchImpl });
+    assert.strictEqual(risk.ok, false);
+    assert.strictEqual(risk.code, 'PLATFORM');
+    assert.strictEqual(risk.platformCode, -352);
+    assert.ok(risk.message.includes('风控'));
+
+    const network = await sender.sendBilibili({
+      room, content: '断网', cookie: 'SESSDATA=abc; bili_jct=csrf9',
+      fetchImpl: async () => { throw new Error('connect ECONNREFUSED'); },
+    });
+    assert.strictEqual(network.code, 'NETWORK');
+  });
+
+  await test('斗鱼发送：STT 转义、vk 签名与登录/弹幕包', async () => {
+    assert.strictEqual(sender.escapeDouyuStt('a@b/c'), 'a@Ab@Sc');
+    assert.strictEqual(sender.escapeDouyuStt(null), '');
+    const stt = sender.buildDouyuStt({ type: 'x', k: '@/' });
+    assert.strictEqual(stt, 'type@=x/k@=@A@S/');
+    assert.deepStrictEqual({ ...douyu.parseStt(stt) }, { type: 'x', k: '@/' });
+
+    const jar = sender.parseCookie('acf_jwt_token=jwt1; acf_ltkid=lk1; acf_stk=stk1; acf_did=dev1; acf_username=user1; auth_wl=pw1');
+    const login = douyu.parseStt(sender.buildDouyuLogin({ roomId: '9999', jar, now: 1700000000000 }));
+    assert.strictEqual(login.type, 'loginreq');
+    assert.strictEqual(login.roomid, '9999');
+    assert.strictEqual(login.jwt, 'jwt1');
+    assert.strictEqual(login.username, 'user1');
+    assert.strictEqual(login.password, 'pw1');
+    assert.strictEqual(login.ltkid, 'lk1');
+    assert.strictEqual(login.stk, 'stk1');
+    assert.strictEqual(login.devid, 'dev1');
+    assert.strictEqual(login.rt, '1700000000');
+    assert.strictEqual(login.vk, sender.douyuVk(1700000000, 'dev1'));
+    assert.strictEqual(login.vk, crypto.createHash('md5').update('1700000000' + sender.DOUYU_VK_SALT + 'dev1').digest('hex'));
+    assert.strictEqual(login.ver, '20220825');
+    assert.strictEqual(login.biz, '1');
+
+    const join = douyu.parseStt(sender.buildDouyuJoin('9999'));
+    assert.deepStrictEqual({ ...join }, { type: 'joingroup', rid: '9999', gid: '1' });
+
+    const chat = douyu.parseStt(sender.buildDouyuChat({ content: '你好\\世界@/测试', devid: 'dev1', uid: '42', now: 1700000000123 }));
+    assert.strictEqual(chat.type, 'chatmessage');
+    assert.strictEqual(chat.content, '你好＼世界@/测试');
+    assert.strictEqual(chat.sender, '42');
+    assert.strictEqual(chat.dy, 'dev1');
+    assert.strictEqual(chat.cst, '1700000000123');
+    assert.strictEqual(chat.col, '0');
+    assert.strictEqual(chat.pe, '0');
+
+    const noLogin = await sender.sendDouyu({ room: { mode: 'real', platform: 'douyu', roomId: '9999' }, content: 'x', cookie: '' });
+    assert.strictEqual(noLogin.code, 'NO_LOGIN');
+    const badRoom = await sender.sendDouyu({ room: { mode: 'real', platform: 'douyu', roomId: 'room' }, content: 'x', cookie: 'acf_jwt_token=a; acf_ltkid=b; acf_stk=c' });
+    assert.strictEqual(badRoom.code, 'BAD_ROOM');
+
+    const unsupported = await sender.sendToRoom({ mode: 'real', platform: 'douyin', roomId: '1' }, 'x');
+    assert.strictEqual(unsupported.code, 'UNSUPPORTED');
+    const local = await sender.sendToRoom({ mode: 'demo', platform: 'bilibili', roomId: '1' }, 'x');
+    assert.strictEqual(local.ok, true);
+    assert.strictEqual(local.local, true);
+  });
+
+  await test('快手发送：结果映射与 mock 发送流程', async () => {
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, { data: { sendLiveComment: { result: '1' } } }).ok, true);
+    assert.strictEqual(sender.mapKuaishouSendResponse(401, {}).code, 'NO_LOGIN');
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, { result: '109' }).code, 'NO_LOGIN');
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, { result: '400002' }).code, 'RISK');
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, { errors: [{ message: 'captcha required' }] }).code, 'RISK');
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, { errors: [{ message: 'something bad' }] }).code, 'PLATFORM');
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, { data: { sendLiveComment: { result: '0' } } }).code, 'PLATFORM');
+    assert.ok(sender.mapKuaishouSendResponse(200, { data: { sendLiveComment: { result: '0' } } }).message.includes('result=0'));
+    assert.strictEqual(sender.mapKuaishouSendResponse(200, null, '<html>').code, 'HTTP');
+
+    const room = { mode: 'real', platform: 'kuaishou', roomId: '3x7cff8hm8b9uwi', key: 'kuaishou:3x7cff8hm8b9uwi' };
+    const noLogin = await sender.sendKuaishou({ room, content: 'hi', cookie: '' });
+    assert.strictEqual(noLogin.code, 'NO_LOGIN');
+    const badRoom = await sender.sendKuaishou({ room: { ...room, roomId: 'https://example.com/xx' }, content: 'hi', cookie: 'kuaishou.server.web_st=st' });
+    assert.strictEqual(badRoom.code, 'BAD_ROOM');
+
+    const liveHtml = (living) => `<html><script>window.__INITIAL_STATE__={"liveroom":{"token":"tok","websocketUrls":[],"playList":[{"isLiving":${living},"liveStream":{"id":"ls-9","caption":"测试直播"},"author":{"id":"au-1","name":"主播"}}]}};</script></html>`;
+    let living = true;
+    let gqlBody = null;
+    let gqlHeaders = null;
+    let pageStatus = 200;
+    const fetchImpl = async (url, opts = {}) => {
+      const target = String(url);
+      if (target.includes('live.kuaishou.com/u/')) {
+        if (pageStatus !== 200) return mockResponse({ status: pageStatus, text: '' });
+        return mockResponse({ text: liveHtml(living) });
+      }
+      if (target.includes('live_graphql')) {
+        gqlBody = JSON.parse(opts.body);
+        gqlHeaders = opts.headers;
+        return mockResponse({ text: JSON.stringify({ data: { sendLiveComment: { result: '1' } } }) });
+      }
+      throw new Error(`未预期请求：${target}`);
+    };
+    const cookie = 'kuaishou.server.web_st=st; kwfv1=kw1';
+    const good = await sender.sendKuaishou({ room, content: '晚上好', cookie, fetchImpl });
+    assert.strictEqual(good.ok, true);
+    assert.strictEqual(gqlBody.operationName, 'SendLiveComment');
+    assert.strictEqual(gqlBody.variables.liveStreamId, 'ls-9');
+    assert.strictEqual(gqlBody.variables.content, '晚上好');
+    assert.ok(String(gqlHeaders.Cookie).includes('kuaishou.server.web_st'));
+    assert.strictEqual(gqlHeaders.kww, 'kw1');
+    assert.ok(String(gqlHeaders.Referer).includes('/u/3x7cff8hm8b9uwi'));
+
+    living = false;
+    const notLive = await sender.sendKuaishou({ room, content: '晚上好', cookie, fetchImpl });
+    assert.strictEqual(notLive.code, 'NOT_LIVE');
+
+    living = true;
+    pageStatus = 404;
+    const notFound = await sender.sendKuaishou({ room, content: '晚上好', cookie, fetchImpl });
+    assert.strictEqual(notFound.code, 'HTTP');
+  });
+
   console.log('\n端到端测试（临时端口 + 临时数据目录）');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'danmaku-hub-test-'));
   const port = 18787 + Math.floor(Math.random() * 200);
@@ -1798,6 +1993,96 @@ async function main() {
         }
         assert.deepStrictEqual(updates.map((m) => m.event.gift.count), [2, 3], '连击更新应广播递增后的数量');
         assert.ok(updates.every((m) => m.event.id === rows[0].id), '更新沿用同一事件 id，前端据此原地更新');
+      } finally {
+        try { ws.close(); } catch (_) { /* noop */ }
+      }
+    });
+
+    await test('跨平台发送弹幕：本地回显、不支持原因、all 模式与参数校验', async () => {
+      const st = await api('GET', '/api/state');
+      assert.ok(st.data.sendCapabilities, '快照应包含 sendCapabilities');
+      assert.strictEqual(st.data.sendLimit, 200);
+      assert.strictEqual(st.data.sendCapabilities.bilibili.supported, true);
+      assert.strictEqual(st.data.sendCapabilities.douyin.supported, false);
+      assert.ok(st.data.sendCapabilities.douyin.reason);
+      const pfs = await api('GET', '/api/platforms');
+      const biliPf = pfs.data.platforms.find((p) => p.id === 'bilibili');
+      const dyPf = pfs.data.platforms.find((p) => p.id === 'douyin');
+      assert.ok(biliPf && biliPf.send && biliPf.send.supported === true, '/api/platforms 应附带 send 能力');
+      assert.ok(dyPf && dyPf.send && dyPf.send.supported === false);
+
+      // 参数校验
+      assert.strictEqual((await api('POST', '/api/send', { text: '   ', targets: ['bilibili:10001'] })).status, 400);
+      assert.strictEqual((await api('POST', '/api/send', { text: 'hi', targets: [] })).status, 400);
+      assert.strictEqual((await api('POST', '/api/send', { text: 'hi', targets: Array.from({ length: 51 }, (_, i) => `bilibili:${i}`) })).status, 400);
+
+      const now = Date.now();
+      const text = `跨平台本地回显 ${now}`;
+      const wsMsgs = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      ws.addEventListener('message', (e) => { try { wsMsgs.push(JSON.parse(e.data)); } catch (_) { /* noop */ } });
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(() => reject(new Error('WS 连接超时')), 3000);
+        ws.addEventListener('open', () => { clearTimeout(t); resolve(); });
+        ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('WS 连接失败')); });
+      });
+      try {
+        // 一条内容同时发到 demo 与 bridge 两个本地房间
+        const r = await api('POST', '/api/send', { text, targets: ['bilibili:10001', 'douyin:dy-888'] });
+        assert.strictEqual(r.status, 200);
+        assert.strictEqual(r.data.ok, true);
+        assert.strictEqual(r.data.total, 2);
+        assert.strictEqual(r.data.sent, 2);
+        assert.strictEqual(r.data.failed, 0);
+        assert.strictEqual(r.data.text, text);
+        assert.ok(r.data.results.every((x) => x.ok && x.local), '本地房间结果应标记 local');
+        for (let i = 0; i < 30 && wsMsgs.filter((m) => m.type === 'event' && m.event.content === text).length < 2; i++) await sleep(100);
+        const pushed = wsMsgs.filter((m) => m.type === 'event' && m.event.content === text);
+        assert.strictEqual(pushed.length, 2, '两个房间都应收到实时广播');
+        assert.deepStrictEqual(new Set(pushed.map((m) => m.event.roomKey)), new Set(['bilibili:10001', 'douyin:dy-888']));
+        assert.strictEqual(pushed[0].event.type, 'danmaku');
+        assert.strictEqual(pushed[0].event.user.name, '聚合台');
+        const ev = await api('GET', '/api/events?limit=500');
+        assert.ok(ev.data.events.some((e) => e.content === text && e.roomKey === 'bilibili:10001'));
+        assert.ok(ev.data.events.some((e) => e.content === text && e.roomKey === 'douyin:dy-888'));
+
+        // 2.5 秒内相同内容被本地去重，结果明确标记 DROPPED
+        const dup = await api('POST', '/api/send', { text, targets: ['bilibili:10001'] });
+        assert.strictEqual(dup.status, 200);
+        assert.strictEqual(dup.data.ok, false);
+        assert.strictEqual(dup.data.failed, 1);
+        assert.strictEqual(dup.data.results[0].code, 'DROPPED');
+
+        // 不存在的房间 → 200，但对应结果标记 NOT_FOUND
+        const missing = await api('POST', '/api/send', { text: `missing ${now}`, targets: ['bilibili:404404'] });
+        assert.strictEqual(missing.status, 200);
+        assert.strictEqual(missing.data.ok, false);
+        assert.strictEqual(missing.data.results[0].code, 'NOT_FOUND');
+        assert.strictEqual(missing.data.results[0].message, '房间不存在');
+
+        // APP 旁听房间明确不支持发送，不制造假成功
+        const net = require('net');
+        const deadPort = await new Promise((resolve) => {
+          const s = net.createServer();
+          s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+        });
+        const appRoom = await api('POST', '/api/rooms', {
+          platform: 'douyin', roomId: 'send-app-1', mode: 'app', label: '旁听发送测试',
+          options: { appPort: deadPort, autoLaunch: false },
+        });
+        assert.strictEqual(appRoom.status, 201);
+        const appSend = await api('POST', '/api/send', { text: `app ${now}`, targets: ['douyin:send-app-1'] });
+        assert.strictEqual(appSend.status, 200);
+        assert.strictEqual(appSend.data.ok, false);
+        assert.strictEqual(appSend.data.results[0].code, 'UNSUPPORTED');
+        assert.ok(/APP 旁听/.test(appSend.data.results[0].message));
+        await api('DELETE', `/api/rooms/${encodeURIComponent('douyin:send-app-1')}`);
+
+        // all: true → 只选中可发送的本地房间（bilibili:10001 / douyin:dy-888 / douyin:dy-combo）
+        const all = await api('POST', '/api/send', { text: `all ${now}`, all: true });
+        assert.strictEqual(all.status, 200);
+        assert.strictEqual(all.data.sent, 3);
+        assert.deepStrictEqual(new Set(all.data.results.map((x) => x.key)), new Set(['bilibili:10001', 'douyin:dy-888', 'douyin:dy-combo']));
       } finally {
         try { ws.close(); } catch (_) { /* noop */ }
       }
