@@ -9,6 +9,7 @@ const GUARD_NAMES = ['', '舰长', '提督', '总督'];
 function normalizeAvatar(raw) {
   const value = String(raw == null ? '' : raw).trim();
   if (!value || value.length > 2048) return '';
+  if (value.startsWith('//')) return `https:${value}`;
   if (/^https?:\/\//i.test(value)) return value;
   if (/^data:image\/(png|jpe?g|webp|gif|svg\+xml)[;,]?/i.test(value)) return value;
   return '';

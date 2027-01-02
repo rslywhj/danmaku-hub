@@ -306,6 +306,7 @@ async function main() {
     assert.deepStrictEqual(customGuard.user.guard, { level: 3, name: '守护骑士团长' });
     assert.strictEqual(customGuard.user.member, '大会员');
     assert.strictEqual(normalizeEvent(room, { type: 'danmaku', user: { name: 'x', avatar: 'javascript:alert(1)' }, content: 'x' }).user.avatar, '');
+    assert.strictEqual(normalizeEvent(room, { type: 'danmaku', user: { name: 'x', avatar: '//i0.hdslb.com/bfs/face/a.jpg' }, content: 'x' }).user.avatar, 'https://i0.hdslb.com/bfs/face/a.jpg', '协议相对头像地址补全 https');
     assert.strictEqual(normalizeEvent(room, { type: 'danmaku', user: { name: 'x', guard: 0, member: '' }, content: 'x' }).user.guard, null);
     assert.ok(normalizeEvent(room, { type: 'danmaku', user: { name: 'x', avatar: 'data:image/svg+xml;charset=utf-8,%3Csvg%2F%3E' }, content: 'x' }).user.avatar.startsWith('data:image/svg+xml'));
   });

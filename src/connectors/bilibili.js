@@ -92,6 +92,7 @@ const AVATAR_BACKOFF_MS = 30 * 1000;
 
 function pickAvatarUrl(raw) {
   const url = String(raw == null ? '' : raw).trim();
+  if (url.startsWith('//')) return `https:${url}`;
   return /^https?:\/\//i.test(url) ? url : '';
 }
 

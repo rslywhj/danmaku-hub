@@ -230,6 +230,8 @@
       const img = document.createElement('img');
       img.alt = '';
       img.decoding = 'async';
+      // B 站等平台的图片 CDN 有防盗链：携带 127.0.0.1 / OBS 页面来源的 Referer 会返回 403，必须不带 Referer 请求
+      img.referrerPolicy = 'no-referrer';
       img.src = user.avatar;
       img.addEventListener('error', () => { if (img.parentNode === avatar) avatar.removeChild(img); });
       avatar.appendChild(img);
