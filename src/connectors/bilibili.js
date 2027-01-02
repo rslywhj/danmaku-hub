@@ -1,6 +1,7 @@
 'use strict';
 
 const zlib = require('zlib');
+const crypto = require('crypto');
 const { BaseConnector } = require('./base');
 
 /**
@@ -72,6 +73,59 @@ async function fetchJson(url, { cookie = '', timeout = 10000 } = {}) {
   return res.json();
 }
 
+// ---------------- WBI 签名（getDanmuInfo 不带 w_rid/wts 时容易被风控返回 -352） ----------------
+const WBI_MIXIN_TAB = [
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+  27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+  37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+  22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+];
+const WBI_CACHE_MS = 30 * 60 * 1000;
+let wbiCache = { raw: '', at: 0 };
+
+/** 64 位 imgKey+subKey 按混排表重排并截取前 32 位，得到 mixin key */
+function wbiMixinKey(rawKey) {
+  return WBI_MIXIN_TAB.map((i) => rawKey[i] || '').join('').slice(0, 32);
+}
+
+/** 对参数按字典序排序并追加 wts / w_rid（md5(query + mixinKey)） */
+function wbiSign(params, rawKey, wts = Math.round(Date.now() / 1000)) {
+  const mixin = wbiMixinKey(String(rawKey || ''));
+  const all = { ...params, wts };
+  const query = Object.keys(all)
+    .sort()
+    .map((k) => {
+      const v = String(all[k]).replace(/[!'()*]/g, '');
+      return `${encodeURIComponent(k)}=${encodeURIComponent(v)}`;
+    })
+    .join('&');
+  const wRid = crypto.createHash('md5').update(query + mixin).digest('hex');
+  return `${query}&w_rid=${wRid}`;
+}
+
+/** 从 nav 接口取 WBI 密钥并缓存；未登录时 nav 也会返回 wbi_img */
+async function fetchWbiKey(cookie) {
+  if (wbiCache.raw && Date.now() - wbiCache.at < WBI_CACHE_MS) return wbiCache.raw;
+  try {
+    const nav = await fetchJson('https://api.bilibili.com/x/web-interface/nav', { cookie });
+    const imgUrl = String((nav && nav.data && nav.data.wbi_img && nav.data.wbi_img.img_url) || '');
+    const subUrl = String((nav && nav.data && nav.data.wbi_img && nav.data.wbi_img.sub_url) || '');
+    const imgKey = imgUrl.split('/').pop().split('.')[0];
+    const subKey = subUrl.split('/').pop().split('.')[0];
+    if (/^[0-9a-f]{32}$/i.test(imgKey) && /^[0-9a-f]{32}$/i.test(subKey)) {
+      wbiCache = { raw: imgKey + subKey, at: Date.now() };
+      return wbiCache.raw;
+    }
+  } catch (_) { /* 取不到密钥时退回未签名请求 */ }
+  return '';
+}
+
+async function danmuQuery(roomId, cookie) {
+  const rawKey = await fetchWbiKey(cookie);
+  const params = { id: roomId, type: 0, web_location: '444.8' };
+  return rawKey ? wbiSign(params, rawKey) : `id=${roomId}&type=0`;
+}
+
 function fatal(message) {
   const err = new Error(message);
   err.fatal = true;
@@ -86,6 +140,7 @@ class BilibiliConnector extends BaseConnector {
     this.realRoomId = 0;
     this.token = '';
     this.buvid = '';
+    this.uid = 0;
     this.manualClose = false;
     this.connectResolve = null;
     this.connectReject = null;
@@ -111,11 +166,12 @@ class BilibiliConnector extends BaseConnector {
     this.emitMeta({ title: room.title || '', online: room.online ?? null, uid: String(room.uid || '') });
     if (Number(room.live_status) !== 1) throw fatal('直播间当前未开播，开播后再连接弹幕');
 
-    // 2. 弹幕服务器与 token（风控严格，需要携带 Cookie）
+    // 2. 弹幕服务器与 token（风控严格：带 WBI 签名 + Cookie）
     let danmu;
     try {
+      const query = await danmuQuery(this.realRoomId, cookie);
       danmu = await fetchJson(
-        `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?id=${this.realRoomId}&type=0`,
+        `https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?${query}`,
         { cookie }
       );
     } catch (err) {
@@ -125,13 +181,15 @@ class BilibiliConnector extends BaseConnector {
     }
     if (danmu.code !== 0 || !danmu.data) {
       if (Number(danmu.code) === -352) {
-        throw fatal('B 站风控拦截（-352）：请在房间高级设置中填写有效 Cookie（含 buvid3 或登录态）后重试');
+        throw fatal('B 站风控拦截（-352）：请先完成登录（扫码 / 浏览器登录 / 从直播姬导入），或在房间高级设置中填写含 buvid3 的有效 Cookie 后重试');
       }
       if (Number(danmu.code) === -101) throw fatal('账号未登录（-101）：请更新 Cookie');
       throw fatal(`获取弹幕 token 失败（code=${danmu.code} ${danmu.message || ''}）`);
     }
     this.token = danmu.data.token;
     this.buvid = (cookie.match(/buvid3=([^;]+)/) || [])[1] || '';
+    // 已登录的 token 必须用对应 uid 认证：uid=0 会被弹幕服务器直接断开（1006 / 提前关闭）
+    this.uid = Number((cookie.match(/DedeUserID=(\d+)/) || [])[1] || 0);
     const hosts = Array.isArray(danmu.data.host_list) && danmu.data.host_list.length
       ? danmu.data.host_list
       : [{ host: 'broadcastlv.chat.bilibili.com', wss_port: 443 }];
@@ -181,7 +239,7 @@ class BilibiliConnector extends BaseConnector {
       ws.onopen = () => {
         if (this.closed || this.ws !== ws) { try { ws.close(); } catch (_) { /* noop */ } return; }
         const auth = {
-          uid: 0,
+          uid: this.uid || 0,
           roomid: this.realRoomId,
           protover: 3,
           buvid: this.buvid,
@@ -340,4 +398,4 @@ class BilibiliConnector extends BaseConnector {
   }
 }
 
-module.exports = { BilibiliConnector, encodePacket, decodePackets };
+module.exports = { BilibiliConnector, encodePacket, decodePackets, wbiMixinKey, wbiSign };

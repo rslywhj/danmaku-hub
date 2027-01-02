@@ -6,6 +6,7 @@
  */
 
 const assert = require('assert');
+const crypto = require('crypto');
 const zlib = require('zlib');
 const fs = require('fs');
 const os = require('os');
@@ -13,7 +14,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const { Store } = require('../src/core/store');
-const { encodePacket, decodePackets, BilibiliConnector } = require('../src/connectors/bilibili');
+const { encodePacket, decodePackets, BilibiliConnector, wbiMixinKey, wbiSign } = require('../src/connectors/bilibili');
 const { normalizeEvent } = require('../src/core/room');
 const { normalizeOverlay, normalizeAliases, OVERLAY_DEFAULTS } = require('../src/core/overlay');
 const { PLATFORMS } = require('../src/core/platforms');
@@ -138,6 +139,15 @@ async function main() {
     assert.strictEqual(events[4].count, 15);
     assert.strictEqual(events[5].type, 'superchat');
     assert.strictEqual(events[5].gift.unit, 30);
+  });
+
+  await test('B 站 WBI 签名：mixin key / 参数排序 / w_rid 计算', () => {
+    const rawKey = '7cd084941338484aae1ad9425b84077c4932caff0ff746eab6f01bf08b70ac45';
+    const mixin = wbiMixinKey(rawKey);
+    assert.strictEqual(mixin, 'ea1db124af3c7062474693fa704f4ff8');
+    const signed = wbiSign({ foo: '114', bar: '514', zab: '1919810', empty: "a'b(c)d!*" }, rawKey, 1702204169);
+    const query = 'bar=514&empty=abcd&foo=114&wts=1702204169&zab=1919810';
+    assert.strictEqual(signed, `${query}&w_rid=${crypto.createHash('md5').update(query + mixin).digest('hex')}`);
   });
 
   await test('统一事件模型：gift 金额计算与字段收敛', () => {
