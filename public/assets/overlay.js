@@ -14,6 +14,7 @@
     bgOpacity: 0.66,
     radius: 12,
     width: 640,
+    layout: 'stack',
     align: 'left',
     position: 'bottom',
     max: 7,
@@ -26,6 +27,7 @@
     extras: { avatar: false, medal: false, guard: false, member: false, wealth: false },
   };
   const THEME_IDS = ['glass', 'neon', 'bubble', 'minimal', 'light'];
+  const LAYOUT_IDS = ['stack', 'line'];
   const ALIGN_IDS = ['left', 'center', 'right'];
   const POS_IDS = ['bottom', 'top'];
   const ANIM_IDS = ['slide', 'fade', 'none'];
@@ -68,7 +70,8 @@
       size: Math.round(num(pick('size'), 12, 56, b.size)),
       bgOpacity: Math.round(num(pick('bgOpacity'), 0, 1, b.bgOpacity) * 100) / 100,
       radius: Math.round(num(pick('radius'), 0, 28, b.radius)),
-      width: Math.round(num(pick('width'), 260, 1200, b.width)),
+      width: Math.round(num(pick('width'), 240, 1600, b.width)),
+      layout: LAYOUT_IDS.includes(pick('layout')) ? pick('layout') : b.layout,
       align: ALIGN_IDS.includes(pick('align')) ? pick('align') : b.align,
       position: POS_IDS.includes(pick('position')) ? pick('position') : b.position,
       max: Math.round(num(pick('max'), 1, 20, b.max)),
@@ -89,7 +92,8 @@
     if (has('size')) cfg.size = Math.round(num(params.get('size'), 12, 56, cfg.size));
     if (has('bg')) cfg.bgOpacity = Math.round(num(params.get('bg'), 0, 1, cfg.bgOpacity) * 100) / 100;
     if (has('radius')) cfg.radius = Math.round(num(params.get('radius'), 0, 28, cfg.radius));
-    if (has('width')) cfg.width = Math.round(num(params.get('width'), 260, 1200, cfg.width));
+    if (has('width')) cfg.width = Math.round(num(params.get('width'), 240, 1600, cfg.width));
+    if (has('layout') && LAYOUT_IDS.includes(params.get('layout'))) cfg.layout = params.get('layout');
     if (has('align') && ALIGN_IDS.includes(params.get('align'))) cfg.align = params.get('align');
     const pos = params.get('pos') || params.get('position');
     if (pos && POS_IDS.includes(pos)) cfg.position = pos;
@@ -142,6 +146,7 @@
     document.body.dataset.pos = cfg.position;
     document.body.dataset.anim = cfg.anim;
     document.body.classList.toggle('no-badge', !cfg.badge);
+    document.body.classList.toggle('layout-stack', cfg.layout === 'stack');
     document.body.classList.toggle('align-center', cfg.align === 'center');
     document.body.classList.toggle('align-right', cfg.align === 'right');
     root.style.setProperty('--size', `${cfg.size}px`);
@@ -201,6 +206,17 @@
 
     const user = ev.user || {};
 
+    // 舰长 / 提督 / 总督：整行高亮描边（1 舰长 蓝 / 2 提督 紫 / 3 总督 金）
+    const guard = user.guard;
+    const guardLevel = guard ? Math.min(3, Math.max(1, Math.round(Number(guard.level) || 1))) : 0;
+    if (guardLevel) row.classList.add(`guard-${guardLevel}`);
+
+    // 单行：head + main 横向排列；双行：head 在上、main 在下（由 body.layout-stack 控制）
+    const head = document.createElement('span');
+    head.className = 'o-head';
+    const main = document.createElement('span');
+    main.className = 'o-main';
+
     // 头像：真实图片加载失败时回退为首字母色块（显隐由 x-avatar 开关控制）
     const avatar = document.createElement('span');
     avatar.className = 'o-avatar';
@@ -213,20 +229,19 @@
       img.addEventListener('error', () => { if (img.parentNode === avatar) avatar.removeChild(img); });
       avatar.appendChild(img);
     }
-    row.appendChild(avatar);
+    head.appendChild(avatar);
 
     const badge = document.createElement('span');
     badge.className = 'o-badge';
     badge.textContent = pf.label;
-    row.appendChild(badge);
+    head.appendChild(badge);
 
     // 扩展信息：舰长 / 粉丝团 / 财富等级 / 会员
-    const guard = user.guard;
     if (guard && guard.name) {
       const el = document.createElement('span');
-      el.className = `o-guard g${Math.min(3, Math.max(1, Number(guard.level) || 1))}`;
+      el.className = `o-guard g${guardLevel || 1}`;
       el.textContent = guard.name;
-      row.appendChild(el);
+      head.appendChild(el);
     }
     const medal = user.medal;
     if (medal && medal.name) {
@@ -240,20 +255,20 @@
         ml.textContent = String(medal.level);
         el.appendChild(ml);
       }
-      row.appendChild(el);
+      head.appendChild(el);
     }
     const wealth = Math.floor(Number(user.level) || 0);
     if (wealth > 0) {
       const el = document.createElement('span');
       el.className = 'o-wealth';
       el.textContent = `LV.${wealth}`;
-      row.appendChild(el);
+      head.appendChild(el);
     }
     if (user.member) {
       const el = document.createElement('span');
       el.className = 'o-member';
       el.textContent = String(user.member).slice(0, 8);
-      row.appendChild(el);
+      head.appendChild(el);
     }
 
     const nameOf = () => {
@@ -265,7 +280,7 @@
 
     if (ev.type === 'gift' || ev.type === 'superchat') {
       row.classList.add(ev.type);
-      row.appendChild(nameOf());
+      head.appendChild(nameOf());
       const text = document.createElement('span');
       text.className = 'o-text';
       if (ev.type === 'gift') {
@@ -279,31 +294,37 @@
       } else {
         text.textContent = `醒目留言${ev.content ? `：${ev.content}` : ''}`;
       }
-      row.appendChild(text);
+      main.appendChild(text);
       const val = document.createElement('span');
       val.className = 'o-val';
       const value = ev.gift ? (ev.gift.value != null ? ev.gift.value : (ev.gift.unit || 0) * (ev.gift.count || 1)) : 0;
       val.textContent = `¥${Math.round(value * 100) / 100}`;
-      row.appendChild(val);
+      main.appendChild(val);
+      row.appendChild(head);
+      row.appendChild(main);
       return row;
     }
 
     if (ev.type === 'danmaku') {
-      row.appendChild(nameOf());
+      head.appendChild(nameOf());
       const text = document.createElement('span');
       text.className = 'o-text';
       text.textContent = String(ev.content == null ? '' : ev.content);
-      row.appendChild(text);
+      main.appendChild(text);
+      row.appendChild(head);
+      row.appendChild(main);
       return row;
     }
 
     // 互动类（进场/关注/点赞/分享）
     row.classList.add('action');
-    row.appendChild(nameOf());
+    head.appendChild(nameOf());
     const text = document.createElement('span');
     text.className = 'o-text';
     text.textContent = ev.content || '';
-    row.appendChild(text);
+    main.appendChild(text);
+    row.appendChild(head);
+    row.appendChild(main);
     return row;
   }
 
@@ -371,6 +392,14 @@
     { name: '南风', level: 38, medal: { name: '小电视', level: 30 }, guard: { level: 1, name: '舰长' }, member: '大会员' },
     { name: '一只鹿', level: 21, medal: { name: '小电视', level: 9 }, guard: null, member: '' },
   ];
+  function demoAvatar(name) {
+    const initial = String(name || '?').slice(0, 1);
+    let hue = 0;
+    for (const ch of String(name || '')) hue = (hue * 31 + ch.codePointAt(0)) % 360;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="hsl(${hue},70%,58%)"/><stop offset="1" stop-color="hsl(${(hue + 48) % 360},66%,40%)"/></linearGradient></defs><rect width="64" height="64" rx="32" fill="url(#g)"/><text x="32" y="45" font-size="32" font-family="sans-serif" font-weight="700" fill="#fff" text-anchor="middle">${initial}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+  for (const u of DEMO_USERS) u.avatar = demoAvatar(u.name);
   const DEMO_TEXTS = ['主播好！', '这波操作太顶了', '666666', '刚进来就被吸引住了', '求个歌单', '画面好清楚', '哈哈哈哈哈', '蹲一个返场'];
   const DEMO_GIFTS = [
     { name: '小心心', unit: 0.1 }, { name: '辣条', unit: 1 }, { name: '奶茶', unit: 15 }, { name: '火箭', unit: 1000 },

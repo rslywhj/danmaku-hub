@@ -14,7 +14,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const { Store } = require('../src/core/store');
-const { encodePacket, decodePackets, BilibiliConnector, wbiMixinKey, wbiSign } = require('../src/connectors/bilibili');
+const { encodePacket, decodePackets, BilibiliConnector, wbiMixinKey, wbiSign, decodeSendGiftV2 } = require('../src/connectors/bilibili');
 const { normalizeEvent } = require('../src/core/room');
 const { normalizeOverlay, normalizeAliases, OVERLAY_DEFAULTS } = require('../src/core/overlay');
 const { PLATFORMS } = require('../src/core/platforms');
@@ -110,11 +110,12 @@ async function main() {
     assert.ok(out.some((p) => p.op === 3));
   });
 
-  await test('B 站命令映射为统一事件', () => {
+  await test('B 站命令映射为统一事件', async () => {
     const events = [];
     const fakeRoom = { platform: 'bilibili', roomId: '1', key: 'bilibili:1', options: {} };
     const conn = new BilibiliConnector(fakeRoom, {});
     conn.emitEvent = (e) => events.push(e);
+    conn._avatarOf = async () => '';
 
     conn._handleCommand({ cmd: 'DANMU_MSG', info: [[], '主播好', [1001, '夜航星'], [12, '小电视']] });
     conn._handleCommand({ cmd: 'SEND_GIFT', data: { uid: 2, uname: '芝士猫', giftName: '小电视', num: 2, total_coin: 200000 } });
@@ -123,6 +124,7 @@ async function main() {
     conn._handleCommand({ cmd: 'LIKE_INFO_V3_UPDATE', data: { click_count: 15 } });
     conn._handleCommand({ cmd: 'SUPER_CHAT_MESSAGE', data: { uid: 4, message: '加油', price: 30000, user_info: { uname: '土豪' } } });
     conn._handleCommand({ cmd: 'COMBO_SEND', data: {} });
+    await new Promise((r) => setTimeout(r, 10));
 
     assert.strictEqual(events.length, 6);
     assert.strictEqual(events[0].type, 'danmaku');
@@ -139,6 +141,131 @@ async function main() {
     assert.strictEqual(events[4].count, 15);
     assert.strictEqual(events[5].type, 'superchat');
     assert.strictEqual(events[5].gift.unit, 30);
+  });
+
+  await test('B 站舰长 / 提督 / 总督身份识别、用户等级与头像补全', async () => {
+    const events = [];
+    const conn = new BilibiliConnector({ platform: 'bilibili', roomId: '1', key: 'bilibili:1', options: {} }, {});
+    conn.emitEvent = (e) => events.push(e);
+    conn._avatarOf = async (uid) => (uid === '1001' ? 'https://example.com/1001.jpg' : '');
+    conn._handleCommand({ cmd: 'DANMU_MSG', info: [[], '舰长来了', [1001, '夜航星'], [12, '小电视'], [18], [], 0, 3] });
+    conn._handleCommand({ cmd: 'DANMU_MSG', info: [[], '提督来了', [1002, '芝士猫'], [], [25], [], 0, 2] });
+    conn._handleCommand({ cmd: 'DANMU_MSG', info: [[], '总督来了', [1003, '小满'], [], [30], [], 0, 1] });
+    conn._handleCommand({ cmd: 'DANMU_MSG', info: [[], '普通观众', [1004, '路人'], [], [5], [], 0, 0] });
+    conn._handleCommand({ cmd: 'DANMU_MSG', info: [[], '对象形式', [1001, '夜航星'], [], [18], [], 0, { guard_level: 3 }] });
+    conn._handleCommand({ cmd: 'SEND_GIFT', data: { uid: 1001, uname: '夜航星', giftName: '辣条', num: 1, total_coin: 1000, guard_level: 3 } });
+    conn._handleCommand({ cmd: 'SUPER_CHAT_MESSAGE', data: { uid: 1002, message: '加油', price: 30000, user_info: { uname: '芝士猫' }, guard_level: 2 } });
+    conn._handleCommand({ cmd: 'GUARD_BUY', data: { uid: 1005, username: '新舰长', gift_name: '舰长', num: 1, price: 138000, guard_level: 3 } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(events.length, 8);
+    assert.deepStrictEqual(events[0].user.guard, { level: 1, name: '舰长' });
+    assert.strictEqual(events[0].user.level, 18);
+    assert.strictEqual(events[0].user.avatar, 'https://example.com/1001.jpg');
+    assert.deepStrictEqual(events[1].user.guard, { level: 2, name: '提督' });
+    assert.ok(!events[1].user.avatar);
+    assert.deepStrictEqual(events[2].user.guard, { level: 3, name: '总督' });
+    assert.strictEqual(events[3].user.guard, null);
+    assert.deepStrictEqual(events[4].user.guard, { level: 1, name: '舰长' });
+    assert.strictEqual(events[4].user.avatar, 'https://example.com/1001.jpg');
+    assert.deepStrictEqual(events[5].user.guard, { level: 1, name: '舰长' });
+    assert.deepStrictEqual(events[6].user.guard, { level: 2, name: '提督' });
+    assert.deepStrictEqual(events[7].user.guard, { level: 1, name: '舰长' });
+    assert.strictEqual(events[7].gift.name, '舰长');
+  });
+
+  await test('B 站新版礼物 SEND_GIFT_V2（pb protobuf）：字段解析、多礼物与映射', async () => {
+    const medal = new ProtoWriter().varintField(5, 21).stringField(6, '小电视').toBuffer();
+    const giftInfo = new ProtoWriter().stringField(1, 'https://i0.hdslb.com/gift.png').toBuffer();
+    const gift1 = new ProtoWriter().varintField(1, 31036).stringField(2, '小花花').varintField(3, 3)
+      .varintField(5, 100).varintField(7, 300).stringField(8, 'gold').varintField(10, 1798897982)
+      .stringField(18, '投喂').bytesField(35, giftInfo).toBuffer();
+    const gift2 = new ProtoWriter().varintField(1, 33988).stringField(2, '人气票').varintField(3, 10)
+      .varintField(5, 100).varintField(7, 1000).stringField(8, 'gold').toBuffer();
+    const pb = new ProtoWriter()
+      .varintField(1, 1926543779).stringField(2, '嘟比嘟比嘟吧_').stringField(3, 'https://i2.hdslb.com/avatar.jpg')
+      .varintField(4, 0x00d1f1).varintField(5, 3).bytesField(8, medal).bytesField(10, gift1).bytesField(10, gift2)
+      .varintField(11, 1).toBuffer();
+    const pb64 = pb.toString('base64');
+
+    const parsed = decodeSendGiftV2(pb64);
+    assert.strictEqual(parsed.uid, '1926543779');
+    assert.strictEqual(parsed.uname, '嘟比嘟比嘟吧_');
+    assert.strictEqual(parsed.face, 'https://i2.hdslb.com/avatar.jpg');
+    assert.strictEqual(parsed.guardLevel, 3);
+    assert.deepStrictEqual(parsed.medal, { name: '小电视', level: 21 });
+    assert.strictEqual(parsed.gifts.length, 2);
+    assert.strictEqual(parsed.gifts[0].giftName, '小花花');
+    assert.strictEqual(parsed.gifts[0].num, 3);
+    assert.strictEqual(parsed.gifts[0].price, 100);
+    assert.strictEqual(parsed.gifts[0].totalCoin, 300);
+    assert.strictEqual(parsed.gifts[0].coinType, 'gold');
+    assert.strictEqual(parsed.gifts[0].icon, 'https://i0.hdslb.com/gift.png');
+    assert.strictEqual(decodeSendGiftV2(''), null);
+
+    const events = [];
+    const conn = new BilibiliConnector({ platform: 'bilibili', roomId: '1', key: 'bilibili:1', options: {} }, {});
+    conn.emitEvent = (e) => events.push(e);
+    conn._handleCommand({ cmd: 'SEND_GIFT_V2', data: { dmscore: 84, pb: pb64 } });
+    conn._handleCommand({ cmd: 'SUPER_CHAT_MESSAGE', data: { uid: 9, message: '加油', price: 30000, user_info: { uname: '土豪', face: 'https://example.com/sc.jpg', guard_level: 3 } } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(events.length, 3);
+    assert.strictEqual(events[0].type, 'gift');
+    assert.strictEqual(events[0].content, '送出 小花花 ×3');
+    assert.strictEqual(events[0].user.id, '1926543779');
+    assert.strictEqual(events[0].user.name, '嘟比嘟比嘟吧_');
+    assert.strictEqual(events[0].user.avatar, 'https://i2.hdslb.com/avatar.jpg');
+    assert.deepStrictEqual(events[0].user.guard, { level: 1, name: '舰长' });
+    assert.deepStrictEqual(events[0].user.medal, { name: '小电视', level: 21 });
+    assert.strictEqual(events[0].gift.name, '小花花');
+    assert.strictEqual(events[0].gift.count, 3);
+    assert.ok(Math.abs(events[0].gift.unit - 0.1) < 1e-9, '300 金瓜子 / 3 个 = 0.1 元/个');
+    assert.strictEqual(events[1].gift.name, '人气票');
+    assert.strictEqual(events[1].gift.count, 10);
+    assert.ok(Math.abs(events[1].gift.unit - 0.1) < 1e-9);
+    assert.strictEqual(events[2].type, 'superchat');
+    assert.strictEqual(events[2].user.avatar, 'https://example.com/sc.jpg');
+    assert.deepStrictEqual(events[2].user.guard, { level: 1, name: '舰长' });
+    assert.strictEqual(events[2].gift.unit, 30);
+  });
+
+  await test('B 站头像批量查询：合并请求、缓存与失败兜底', async () => {
+    const conn = new BilibiliConnector({ platform: 'bilibili', roomId: '1', key: 'bilibili:1', options: {} }, {});
+    const originalFetch = global.fetch;
+    const calls = [];
+    global.fetch = async (url) => {
+      calls.push(String(url));
+      return {
+        ok: true,
+        json: async () => ({
+          code: 0,
+          data: [
+            { mid: 2001, face: 'https://example.com/2001.jpg' },
+            { mid: 2002, face: 'http://example.com/2002.jpg' },
+          ],
+        }),
+      };
+    };
+    try {
+      const [a, b] = await Promise.all([conn._avatarOf('2001'), conn._avatarOf('2002')]);
+      assert.strictEqual(a, 'https://example.com/2001.jpg');
+      assert.strictEqual(b, 'http://example.com/2002.jpg');
+      assert.strictEqual(calls.length, 1);
+      assert.ok(calls[0].includes('uids=2001,2002'), calls[0]);
+      // 命中缓存不再请求
+      assert.strictEqual(await conn._avatarOf('2001'), 'https://example.com/2001.jpg');
+      assert.strictEqual(calls.length, 1);
+      // 批量接口失败时退回头像卡片接口
+      global.fetch = async (url) => {
+        calls.push(String(url));
+        if (String(url).includes('user/cards')) return { ok: false, json: async () => ({}) };
+        return { ok: true, json: async () => ({ code: 0, data: { card: { face: 'https://example.com/2003.jpg' } } }) };
+      };
+      assert.strictEqual(await conn._avatarOf('2003'), 'https://example.com/2003.jpg');
+      assert.ok(calls.some((u) => u.includes('user/cards') && u.includes('2003')));
+      assert.ok(calls.some((u) => u.includes('web-interface/card') && u.includes('mid=2003')));
+    } finally {
+      global.fetch = originalFetch;
+    }
   });
 
   await test('B 站 WBI 签名：mixin key / 参数排序 / w_rid 计算', () => {
@@ -228,7 +355,10 @@ async function main() {
     assert.strictEqual(cfg.anim, OVERLAY_DEFAULTS.anim);
     assert.strictEqual(cfg.max, 20);
     assert.strictEqual(cfg.ttl, 3000);
-    assert.strictEqual(cfg.width, 1200);
+    assert.strictEqual(cfg.width, 1600);
+    assert.strictEqual(cfg.layout, OVERLAY_DEFAULTS.layout);
+    assert.strictEqual(normalizeOverlay({ layout: 'line' }, OVERLAY_DEFAULTS).layout, 'line');
+    assert.strictEqual(normalizeOverlay({ layout: 'diagonal' }, OVERLAY_DEFAULTS).layout, OVERLAY_DEFAULTS.layout);
     assert.deepStrictEqual(cfg.types, OVERLAY_DEFAULTS.types);
     assert.deepStrictEqual(cfg.platforms, ['bilibili']);
     // 扩展信息开关：对象 / 逗号字符串均可，未列出的为关闭

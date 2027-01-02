@@ -32,14 +32,15 @@
 - **聚合弹幕流**：所有房间事件按时间合并滚动，支持按类型（弹幕/礼物/互动/系统）、平台多选、关键词/昵称搜索过滤，支持暂停暂存、回到底部、清屏。
 - **数据洞察**：每分钟事件趋势堆叠柱状图（自适应 12→30 分钟窗口）、礼物贡献榜、平台占比、高频热词、在线房间数、滚动 60 秒事件速率、礼物总价值。
 - **实时推送**：基于自实现的 RFC 6455 WebSocket 服务，新页面秒开快照，事件增量推送，统计 700ms 节流。
-- **OBS 透明浮层**：`/overlay` 页面透明背景，内置 5 套主题模板（玻璃 / 霓虹 / 气泡 / 极简 / 浅色），字号、背景透明度、圆角、行宽、对齐、位置、条数、停留时长、动画、平台角标均可调，可直接添加为 OBS 浏览器源。
+- **OBS 透明浮层**：`/overlay` 页面透明背景，内置 5 套主题模板（玻璃 / 霓虹 / 气泡 / 极简 / 浅色），字号、背景透明度、圆角、最大宽度、单行/双行布局、对齐、位置、条数、停留时长、动画、平台角标均可调，可直接添加为 OBS 浏览器源；双行布局把「头像/平台角标/舰长/粉丝团/会员/昵称」放在第一行、弹幕正文放在第二行，信息多也不拥挤。
 - **所见即所得的浮层样式面板**：看板内点「浮层样式」即可选模板、拖滑块、勾选展示类型/平台、开关扩展信息，右侧 iframe 实时预览（按 OBS 画布比例缩小），一键复制 OBS 地址，保存后已打开的浮层即时生效。
-- **扩展信息按需展示**：头像、粉丝团（含等级）、舰长/提督/总督、会员、财富等级 5 项可独立开关，默认全部关闭，浮层保持清爽。
+- **扩展信息按需展示**：头像、粉丝团（含等级）、舰长/提督/总督、会员、财富等级 5 项可独立开关，默认全部关闭，浮层保持清爽；头像由各平台消息直接解析（B 站弹幕包不含头像，会按 uid 批量查询名片并缓存），加载失败时回退首字母色块。
+- **舰长 / 提督 / 总督高亮**：B 站弹幕、礼物、醒目留言与进房/关注消息会识别大航海身份（`DANMU_MSG` 的 `info[7]`、`SEND_GIFT_V2` 的 sender `guard_level`、SC 的 `user_info.guard_level`），看板弹幕流与 OBS 浮层都会给整行加上对应配色的边框（舰长蓝 / 提督紫 / 总督金）并显示身份徽章，舰长发言在弹幕海里一眼可见。
 - **平台别名**：每个平台可自定义展示名（如 `bilibili` → 小破站、`douyin` → 抖音直播），看板房间卡、弹幕流、浮层角标统一生效；浮层也可用 URL 参数临时覆盖，便于同一台 OBS 放多套风格。
 - **接入方式灵活**：
   - `demo` 模拟弹幕：本地生成拟真事件（分平台话术、昵称、礼物目录、大额打赏用户），开箱即用；
   - `real` 真实连接：内置 7 个平台的真实弹幕协议实现（协议编解码全部自实现，零第三方依赖）：
-    - B 站：弹幕二进制协议（token 认证、brotli/zlib 解包、心跳、命令映射、断线重连）；
+    - B 站：弹幕二进制协议（WBI 签名、token 认证、brotli/zlib 解包、心跳、命令映射、断线重连）；弹幕解析用户等级、粉丝团与 `info[7]` 大航海身份，按 uid 批量补全头像并缓存；礼物同时兼容旧版 JSON `SEND_GIFT` 与新版 `SEND_GIFT_V2`（`data.pb` base64 protobuf，含多礼物、舰长身份、粉丝团、实付金额）；
     - 抖音：页面取房号与 ttwid、本地 X-Bogus 签名、gzip + protobuf PushFrame、心跳与 ack；
     - 虎牙：Tars 协议订阅 `live:/chat:` 分组、命令 7/22 推送解析、人气与礼物（金豆换算）；
     - 斗鱼：STT 文本协议（689 包、loginreq/joingroup、45s 心跳、粘包拆分与 STT 转义）；
@@ -187,7 +188,8 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 | `size` | 22 | 字号像素（12–56） |
 | `bg` | 0.66 | 背景不透明度（0–1），`0` 为仅文字无底色 |
 | `radius` | 12 | 圆角像素（0–28） |
-| `width` | 640 | 弹幕行最大宽度（260–1200），超出自动换行 |
+| `width` | 640 | 弹幕行最大宽度（240–1600），超出自动换行；单行/双行布局都生效 |
+| `layout` | `stack` | 行布局：`stack` 双行（用户信息在上、弹幕正文在下）/ `line` 单行 |
 | `align` | `left` | 文本对齐：`left` / `center` / `right` |
 | `pos` | `bottom` | 贴靠位置：`bottom` 底部堆叠 / `top` 顶部堆叠 |
 | `max` | 7 | 最多同时显示的条数（1–20） |
@@ -201,9 +203,11 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 | `aliases` | 用已保存别名 | 临时覆盖平台角标文案，形如 `bilibili=小破站,douyin=抖音`；`id=` 留空表示回退默认简称 |
 | `demo` | 0 | `demo=1` 时不连服务端，循环播放演示弹幕，便于调样式 |
 
-例：`/overlay?theme=glass&size=22&align=left&max=7&extras=avatar,medal,guard`
+例：`/overlay?theme=glass&size=22&layout=stack&width=760&align=left&max=7&extras=avatar,medal,guard`
 
 扩展信息说明：`avatar` 显示观众头像（无头像或加载失败时回退为首字母色块）；`medal` 显示粉丝团名称与等级；`guard` 显示舰长/提督/总督身份（按等级配色）；`member` 显示会员身份（如大会员、VIP）；`wealth` 显示财富等级 `LV.n`（取事件 `user.level`）。这些字段来自事件 `user` 对象，外部推流时可按需带上。
+
+只要事件带 `user.guard`，无论扩展开关是否打开，浮层与看板都会给该行加舰长配色描边（舰长蓝 / 提督紫 / 总督金），作为醒目提示；身份徽章文字则由 `guard` 扩展开关控制。
 
 平台别名保存在全局设置中，看板房间卡、弹幕流标签、浮层角标共用同一套映射；浮层的 `aliases` 参数只影响当前这个浏览器源。
 
@@ -257,7 +261,11 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 
 ### 各平台内置连接器
 
-- **B 站**：`get_info` 查房号/标题/开播状态 → `nav` 取 WBI 密钥（`wbi_img`，缓存 30 分钟）对 `getDanmuInfo` 做 WBI 签名（`wts` + `w_rid = md5(query + mixinKey)`，带 `web_location=444.8`，避免被风控 `-352`）→ 取 token 与弹幕服务器 → WebSocket `/sub` 发送 `op=7` 认证（已登录时 `uid` 取 Cookie 里的 `DedeUserID`，`buvid` 取 `buvid3`，否则会被服务器直接断开）→ 每 30 秒 `op=2` 心跳 → 解包 `op=5`（protover 2=zlib，3=brotli）→ 映射 `DANMU_MSG / SEND_GIFT / GUARD_BUY / INTERACT_WORD / LIKE_INFO_V3_UPDATE / SUPER_CHAT_MESSAGE`。
+- **B 站**：`get_info` 查房号/标题/开播状态 → `nav` 取 WBI 密钥（`wbi_img`，缓存 30 分钟）对 `getDanmuInfo` 做 WBI 签名（`wts` + `w_rid = md5(query + mixinKey)`，带 `web_location=444.8`，避免被风控 `-352`）→ 取 token 与弹幕服务器 → WebSocket `/sub` 发送 `op=7` 认证（已登录时 `uid` 取 Cookie 里的 `DedeUserID`，`buvid` 取 `buvid3`，否则会被服务器直接断开）→ 每 30 秒 `op=2` 心跳 → 解包 `op=5`（protover 2=zlib，3=brotli）→ 映射 `DANMU_MSG / SEND_GIFT / SEND_GIFT_V2 / GUARD_BUY / INTERACT_WORD / LIKE_INFO_V3_UPDATE / SUPER_CHAT_MESSAGE`。
+  - `DANMU_MSG`：用户等级取 `info[4][0]`，粉丝团取 `info[3]`，大航海身份取 `info[7]`（B 站 `guard_level`：3 舰长 / 2 提督 / 1 总督，统一映射为内部 1/2/3）；
+  - 头像：弹幕包不含头像，连接器用 `api.vc.bilibili.com/account/v1/user/cards?uids=...` 按 uid 批量查询（约 60ms 聚合窗口、最多 50 个/批、结果缓存），失败时退回 `x/web-interface/card?mid=...`；事件按到达顺序排队发出，避免异步补头像打乱弹幕顺序；
+  - 礼物：平台已逐步把礼物改为 `SEND_GIFT_V2`（`data.pb` 为 base64 protobuf），连接器内置极简 protobuf 读取器解析发送者/头像/大航海/粉丝团与礼物条目（支持一条消息多个礼物、`num`、`price`、`total_coin`、`coin_type`、`timestamp`、`icon`），并保留旧版 JSON `SEND_GIFT` 兼容；
+  - `SUPER_CHAT_MESSAGE` 同时带上 `user_info.face` 头像与 `guard_level`/`medal_info` 身份信息。
 - **抖音**：`live.douyin.com/<房间号>` 页面取真实 `roomId`、`ttwid`、开播状态 → 本地生成 `X-Bogus` 签名（13 段 k=v 取 md5 → 自定义字符表 + RC4）→ 连接 `webcast/im/push/v2` WebSocket（gzip + protobuf `PushFrame`）→ 每 10 秒 `hb` 心跳、按 `logId` 回 `ack` → 解析 `WebcastChatMessage / GiftMessage / MemberMessage / LikeMessage / SocialMessage / RoomUserSeqMessage`，礼物价格按 1 抖币 = 0.1 元换算，含粉丝团与财富等级。
 - **虎牙**：`mp.huya.com` 取主播 `uid` 与开播状态 → 连接 `wsapi.huya.com`（Tars 编码的 `baseinfo`）→ 命令 16 订阅 `live:<uid>` / `chat:<uid>` → 解析命令 7（单条）与命令 22（分组批量）推送，`uri`：1400 弹幕、8006 人气、6501 礼物（金豆，1 元 = 1000 金豆）、6111 进房 → 每 30 秒命令 33 心跳。Tars 编解码由项目内 `tars.js` 自实现。
 - **斗鱼**：`open.douyucdn.cn` 取标题/开播状态/人气 → 连接 `wss://danmuproxy.douyu.com:8506`（689 类型 STT 包，`loginreq` + `joingroup gid=-9999`）→ 每 45 秒 `mrkl` 心跳 → 拆分粘包并解析 STT（`@S` → `/`、`@A` → `@`）→ `chatmsg / uenter / dgb / rss / oni`（人气支持「1.4万」换算），弹幕用户带等级、粉丝牌与头像。
@@ -362,11 +370,13 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 
 ## 八、测试
 
-`npm test` 共 36 项，全部通过：
+`npm test` 共 39 项，全部通过：
 
 - 单元：
   - B 站协议包明文编解码、zlib/brotli 压缩多包粘连解码、6 类 B 站命令映射、WBI 签名（mixin key / 参数排序与过滤 / `w_rid` 计算）；
-  - 事件模型字段收敛（含头像/舰长/会员等扩展字段）与金额计算、Store 去重/统计/礼物榜/热词/自适应分钟窗口、浮层配置与平台别名归一化；
+  - B 站大航海身份识别（`info[7]` 3/2/1 → 舰长/提督/总督、对象形式 `guard_level`、用户等级与 `SEND_GIFT` / SC / `GUARD_BUY` 身份）、弹幕头像补全（顺序发出、命中缓存不重复请求、批量查询失败退回名片接口）；
+  - B 站 `SEND_GIFT_V2`：protobuf 字段解析（多送礼条目、数量、单价/实付总额、金币类型、礼物图标、发送者头像/大航海/粉丝团）与事件映射；
+  - 事件模型字段收敛（含头像/舰长/会员等扩展字段）与金额计算、Store 去重/统计/礼物榜/热词/自适应分钟窗口、浮层配置（含 `layout` 双行/单行与 240–1600 宽度夹取）与平台别名归一化；
   - 平台注册表与连接器工厂（B 站 / 抖音 / 虎牙 / 斗鱼 / 小红书 / 快手 / 视频号 共 7 个平台支持 real，登录提示齐全；`app` 模式仅对抖音 / 快手开放，B 站选 `app` 会提示改用「从直播姬导入」+ 真实连接）；
   - 虎牙协议：baseinfo Tars 编码、订阅/心跳帧、命令 17 回执、命令 7 推送、弹幕/礼物/进房/人气解析（含金豆换算）；
   - 抖音协议：X-Bogus 稳定输出与字符表、64 位 `logId` 的 BigInt varint 不截断、心跳/ack 帧、页面解析（忽略导航 title / `$undefined`）、用户/粉丝团/礼物消息、gzip + PushFrame 拆帧；
@@ -403,7 +413,7 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 | --- |
 | ![主看板](docs/screenshots/dashboard-alias.png) |
 
-| 浮层样式面板（模板 / 滑块 / 类型与平台 / 别名 / 实时预览） | 扩展信息全开（头像 · 粉丝团 · 舰长 · 会员 · 财富等级） |
+| 浮层样式面板（模板 / 滑块 / 单行双行布局 / 类型与平台 / 别名 / 实时预览） | 扩展信息全开 + 双行布局（头像 · 粉丝团 · 舰长 · 会员 · 财富等级，舰长蓝框 / 提督紫框 / 总督金框） |
 | --- | --- |
 | ![浮层样式](docs/screenshots/style-editor.png) | ![扩展信息](docs/screenshots/style-extras.png) |
 
@@ -441,6 +451,7 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 - **视频号（实验性）**：依赖本机 Chrome / Edge 与「视频号助手」登录态，只能在账号正在开播时采集，且采集的是账号维度的直播消息（房间号仅用于区分）；建议专用小号并保持登录。弹幕延迟取决于管理页自身轮询频率。无浏览器环境会直接报错提示。
 - **APP 旁听 / 从 APP 导入（实验性）**：直播伴侣类 APP 没有官方本地弹幕接口，本工具走的是「Chromium / Electron 调试端口 + CDP」旁听思路——只监听 `127.0.0.1` 上的调试端口、不修改任何 APP 文件、不关闭 APP；副作用是连接时该 APP 会以带 `--remote-debugging-port` 参数启动（若它已在运行且没带调试端口，需先完全退出，或在 APP 启动参数里自带该参数）。直播伴侣是单实例应用，若你不想让本工具拉起它，可自行带调试参数启动后把房间 `options.autoLaunch` 设为 `false`。各平台安装路径 / 可执行文件名（如抖音 `StreamingTool.exe` / `webcast_mate.exe`）为常见候选，找不到时请用 `options.appExe` 或环境变量 `DANMAKU_DOUYIN_APP_EXE` / `DANMAKU_KUAISHOU_APP_EXE` 显式指定；抖音直播伴侣 / 快手直播伴侣的真实 APP 旁听需在本机安装后实测（本仓库已用无头 Chrome 端到端验证过完整 CDP 二进制帧旁听链路）。哔哩哔哩直播姬的弹幕由原生进程直接接收、日志中也没有弹幕正文，**无法旁听**，仅支持「从直播姬导入」登录态后走 `real` 真实连接；从 APP 导入的登录态（`source: "app"`）不会自动续期，失效后重新导入。
 - **浏览器登录**：会真实启动一个本机 Chrome / Edge 窗口（独立配置目录 `data/browser-profiles/<platform>`，保留在该目录的登录态请按账号凭据同等对待，已在 `.gitignore` 中随 `data/` 排除）。取消登录或关闭弹窗会关闭该窗口；若你手动关闭了窗口，登录会在下一次轮询时以「登录窗口已关闭」结束。B 站浏览器登录不会拿到 `refresh_token`（仅扫码登录支持自动续期）。
+- B 站 `SEND_GIFT_V2` 的 `total_coin`/`price` 按旧版口径换算为人民币（1000 金瓜子 = 1 元，如粉丝团灯牌 100 → ¥0.1），盲盒按盲盒本体价格计；银瓜子礼物与旧版 `SEND_GIFT` 保持同一换算口径，未单独区分免费银瓜子。
 - 斗鱼礼物（`dgb` 消息）不含单价，礼物价值记为 0；抖音、虎牙、小红书、视频号礼物单价按公开换算（1 抖币 = 0.1 元、1000 金豆 = 1 元、1 薯币 ≈ 0.1 元、10 微信豆 = 1 元）估算，可能与实际活动价存在偏差。
 - B 站真实连接受 `-352` 风控影响：连接器已内置 WBI 签名（`getDanmuInfo` 带 `w_rid/wts`）并用登录 Cookie 的 `DedeUserID` 作为 WebSocket 认证 `uid`，登录后即可正常连接；仍建议使用扫码登录 / 浏览器登录 / 从直播姬导入的完整登录态（至少含 `buvid3`）。手动粘贴的 Cookie 无法自动续期。`refresh_token` 同一账号只应在一个客户端续期，避免多客户端互踢。
 - 登录态（Cookie / `refresh_token`）与浏览器配置目录仅保存在本机 `data/accounts.json`（权限 0600）与 `data/browser-profiles/`，等同账号凭据：请勿提交到版本库（已在 `.gitignore` 中排除）、不要使用主账号、不要把本服务直接暴露到公网。

@@ -8,7 +8,7 @@
 
   // 浮层默认值与主题清单（快照会带服务端的权威版本，这里是首屏兜底）
   const FALLBACK_OVERLAY = {
-    theme: 'glass', size: 22, bgOpacity: 0.66, radius: 12, width: 640,
+    theme: 'glass', size: 22, bgOpacity: 0.66, radius: 12, width: 640, layout: 'stack',
     align: 'left', position: 'bottom', max: 7, ttl: 16000, anim: 'slide',
     badge: true, types: ['danmaku', 'gift', 'superchat'], platforms: [], keyword: '',
     extras: { avatar: false, medal: false, guard: false, member: false, wealth: false },
@@ -488,6 +488,17 @@
     badge.style.setProperty('--pc', pf.color);
     badge.textContent = pf.short || pf.name;
     row.appendChild(badge);
+
+    // 舰长 / 提督 / 总督：身份徽章 + 整行高亮边框
+    const guard = ev.user && ev.user.guard;
+    if (guard) {
+      const gLevel = Math.min(3, Math.max(1, Math.round(Number(guard.level) || 1)));
+      row.classList.add(`guard-${gLevel}`);
+      const chip = document.createElement('span');
+      chip.className = `guard g${gLevel}`;
+      chip.textContent = guard.name || ['', '舰长', '提督', '总督'][gLevel];
+      row.appendChild(chip);
+    }
 
     if (ev.type === 'gift' || ev.type === 'superchat') {
       row.className += ' msg-gift';
@@ -1516,6 +1527,7 @@ Content-Type: application/json
     els.valWidth.textContent = `${o.width}px`;
     els.valMax.textContent = `${o.max} 条`;
     els.valTtl.textContent = `${Math.round(o.ttl / 1000)} 秒`;
+    for (const btn of $$('button', els.optLayout)) btn.classList.toggle('active', btn.dataset.val === o.layout);
     for (const btn of $$('button', els.optAlign)) btn.classList.toggle('active', btn.dataset.val === o.align);
     for (const btn of $$('button', els.optPos)) btn.classList.toggle('active', btn.dataset.val === o.position);
     for (const btn of $$('button', els.optAnim)) btn.classList.toggle('active', btn.dataset.val === o.anim);
@@ -1539,6 +1551,7 @@ Content-Type: application/json
     if (o.bgOpacity !== base.bgOpacity) p.set('bg', String(o.bgOpacity));
     if (o.radius !== base.radius) p.set('radius', String(o.radius));
     if (o.width !== base.width) p.set('width', String(o.width));
+    if (o.layout !== base.layout) p.set('layout', o.layout);
     if (o.align !== base.align) p.set('align', o.align);
     if (o.position !== base.position) p.set('pos', o.position);
     if (o.max !== base.max) p.set('max', String(o.max));
@@ -1687,6 +1700,7 @@ Content-Type: application/json
     }
 
     const segGroups = [
+      ['optLayout', 'layout'],
       ['optAlign', 'align'],
       ['optPos', 'position'],
       ['optAnim', 'anim'],
@@ -1979,6 +1993,7 @@ Content-Type: application/json
     els.valWidth = $('#valWidth');
     els.valMax = $('#valMax');
     els.valTtl = $('#valTtl');
+    els.optLayout = $('#optLayout');
     els.optAlign = $('#optAlign');
     els.optPos = $('#optPos');
     els.optAnim = $('#optAnim');

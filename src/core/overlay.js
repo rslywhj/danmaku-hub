@@ -37,6 +37,12 @@ const OVERLAY_EXTRA_OPTIONS = [
 const OVERLAY_EXTRA_IDS = OVERLAY_EXTRA_OPTIONS.map((e) => e.id);
 const DEFAULT_EXTRAS = { avatar: false, medal: false, guard: false, member: false, wealth: false };
 const ALIGN_IDS = ['left', 'center', 'right'];
+/** 行布局：line 单行；stack 双行（第一行用户信息/身份徽章，第二行弹幕正文） */
+const OVERLAY_LAYOUT_OPTIONS = [
+  { id: 'stack', name: '双行', desc: '用户信息在上、弹幕正文在下，适合开启头像与徽章' },
+  { id: 'line', name: '单行', desc: '所有内容排成一行，紧凑省空间' },
+];
+const LAYOUT_IDS = OVERLAY_LAYOUT_OPTIONS.map((l) => l.id);
 const POSITION_IDS = ['bottom', 'top'];
 const ANIM_IDS = ['slide', 'fade', 'none'];
 
@@ -46,6 +52,7 @@ const OVERLAY_DEFAULTS = {
   bgOpacity: 0.66,
   radius: 12,
   width: 640,
+  layout: 'stack',
   align: 'left',
   position: 'bottom',
   max: 7,
@@ -105,7 +112,8 @@ function normalizeOverlay(input, base) {
     size: Math.round(clampNum(pick('size'), 12, 56, b.size)),
     bgOpacity: Math.round(clampNum(pick('bgOpacity'), 0, 1, b.bgOpacity) * 100) / 100,
     radius: Math.round(clampNum(pick('radius'), 0, 28, b.radius)),
-    width: Math.round(clampNum(pick('width'), 260, 1200, b.width)),
+    width: Math.round(clampNum(pick('width'), 240, 1600, b.width)),
+    layout: LAYOUT_IDS.includes(pick('layout')) ? pick('layout') : b.layout,
     align: ALIGN_IDS.includes(pick('align')) ? pick('align') : b.align,
     position: POSITION_IDS.includes(pick('position')) ? pick('position') : b.position,
     max: Math.round(clampNum(pick('max'), 1, 20, b.max)),
@@ -143,6 +151,8 @@ module.exports = {
   OVERLAY_EXTRA_IDS,
   DEFAULT_EXTRAS,
   ALIGN_IDS,
+  OVERLAY_LAYOUT_OPTIONS,
+  LAYOUT_IDS,
   POSITION_IDS,
   ANIM_IDS,
   OVERLAY_DEFAULTS,

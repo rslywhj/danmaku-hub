@@ -3,6 +3,7 @@
 const zlib = require('zlib');
 const crypto = require('crypto');
 const { BaseConnector } = require('./base');
+const { eachField } = require('./proto');
 
 /**
  * B 站直播弹幕真实连接器（纯协议实现，无第三方依赖）。
@@ -22,6 +23,15 @@ const OP_AUTH = 7;
 const OP_AUTH_REPLY = 8;
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+// 统一事件模型：1 舰长 / 2 提督 / 3 总督；B 站 guard_level：1 总督 / 2 提督 / 3 舰长
+const GUARD_NAMES = ['', '舰长', '提督', '总督'];
+function biliGuard(raw) {
+  const n = Math.round(Number(raw && typeof raw === 'object' ? raw.guard_level : raw) || 0);
+  if (n < 1 || n > 3) return null;
+  const level = 4 - n;
+  return { level, name: GUARD_NAMES[level] };
+}
 
 function encodePacket(op, body, protover = 1) {
   const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
@@ -71,6 +81,114 @@ async function fetchJson(url, { cookie = '', timeout = 10000 } = {}) {
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
+}
+
+// ---------------- 用户头像补全（弹幕包不含头像，按 uid 批量查询并缓存） ----------------
+const AVATAR_BATCH_MAX = 50;
+const AVATAR_BATCH_DELAY = 60;
+const AVATAR_WAIT_MS = 1200;
+const AVATAR_CACHE_MAX = 1500;
+
+function pickAvatarUrl(raw) {
+  const url = String(raw == null ? '' : raw).trim();
+  return /^https?:\/\//i.test(url) ? url : '';
+}
+
+/** 批量查询用户名片：成功返回 Map<uid, face>，失败返回 null（调用方走兜底） */
+async function fetchAvatarBatch(uids, cookie) {
+  if (!uids.length) return new Map();
+  try {
+    const res = await fetch(`https://api.vc.bilibili.com/account/v1/user/cards?uids=${uids.map(encodeURIComponent).join(',')}`, {
+      headers: { 'User-Agent': UA, Referer: 'https://live.bilibili.com/', ...(cookie ? { Cookie: cookie } : {}) },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (Number(json.code) !== 0 || !Array.isArray(json.data)) return null;
+    const out = new Map();
+    for (const card of json.data) {
+      const mid = card && card.mid != null ? String(card.mid) : '';
+      const face = pickAvatarUrl(card && card.face);
+      if (mid && face) out.set(mid, face);
+    }
+    return out;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function fetchAvatarSingle(uid, cookie) {
+  try {
+    const res = await fetch(`https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(uid)}`, {
+      headers: { 'User-Agent': UA, Referer: 'https://live.bilibili.com/', ...(cookie ? { Cookie: cookie } : {}) },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return '';
+    const json = await res.json();
+    if (Number(json.code) !== 0) return '';
+    return pickAvatarUrl(json.data && json.data.card && json.data.card.face);
+  } catch (_) {
+    return '';
+  }
+}
+
+// ---------------- SEND_GIFT_V2（B 站新版礼物：data.pb 为 base64 protobuf） ----------------
+/**
+ * 解析 SEND_GIFT_V2 的 pb 字段。
+ * 顶层：1 uid / 2 uname / 3 face / 5 guard_level / 8 medal_info{5 level,6 name} / 10 gift(可多条)
+ * 礼物：1 giftId / 2 giftName / 3 num / 5 price(单价) / 7 total_coin(实付总额) / 8 coin_type /
+ *       10 timestamp / 18 action / 35 gift_info{1 png}
+ */
+function decodeSendGiftV2(pbBase64) {
+  const raw = String(pbBase64 || '').trim();
+  if (!raw) return null;
+  let buf;
+  try { buf = Buffer.from(raw, 'base64'); } catch (_) { return null; }
+  if (!buf.length) return null;
+  const out = { uid: '', uname: '', face: '', guardLevel: 0, medal: null, gifts: [] };
+
+  const parseGift = (sub) => {
+    const gift = { giftId: '', giftName: '', num: 1, price: 0, totalCoin: 0, coinType: 'gold', timestamp: 0, action: '', icon: '' };
+    eachField(sub, (field, wire, r) => {
+      if (field === 1 && wire === 0) gift.giftId = String(r.readInt());
+      else if (field === 2 && wire === 2) gift.giftName = r.readString();
+      else if (field === 3 && wire === 0) gift.num = r.readInt();
+      else if (field === 5 && wire === 0) gift.price = r.readInt();
+      else if (field === 7 && wire === 0) gift.totalCoin = r.readInt();
+      else if (field === 8 && wire === 2) gift.coinType = r.readString();
+      else if (field === 10 && wire === 0) gift.timestamp = r.readInt();
+      else if (field === 18 && wire === 2) gift.action = r.readString();
+      else if (field === 35 && wire === 2) {
+        eachField(r.readBytes(), (f2, w2, r2) => {
+          if (f2 === 1 && w2 === 2) gift.icon = r2.readString();
+        });
+      }
+    });
+    return gift;
+  };
+
+  try {
+    eachField(buf, (field, wire, r) => {
+      if (field === 1 && wire === 0) out.uid = String(r.readInt());
+      else if (field === 2 && wire === 2) out.uname = r.readString();
+      else if (field === 3 && wire === 2) out.face = r.readString();
+      else if (field === 5 && wire === 0) out.guardLevel = r.readInt();
+      else if (field === 8 && wire === 2) {
+        const medal = { name: '', level: 0 };
+        eachField(r.readBytes(), (f2, w2, r2) => {
+          if (f2 === 5 && w2 === 0) medal.level = r2.readInt();
+          else if (f2 === 6 && w2 === 2) medal.name = r2.readString();
+        });
+        if (medal.name) out.medal = { name: medal.name, level: medal.level };
+      } else if (field === 10 && wire === 2) {
+        const g = parseGift(r.readBytes());
+        if (g.giftName || g.giftId) out.gifts.push(g);
+      }
+    });
+  } catch (_) {
+    return null;
+  }
+  return out;
 }
 
 // ---------------- WBI 签名（getDanmuInfo 不带 w_rid/wts 时容易被风控返回 -352） ----------------
@@ -144,12 +262,20 @@ class BilibiliConnector extends BaseConnector {
     this.manualClose = false;
     this.connectResolve = null;
     this.connectReject = null;
+    this._cookie = '';
+    this._avatars = new Map();
+    this._avatarPending = new Map();
+    this._avatarQueue = [];
+    this._avatarTimer = null;
+    this._emitQueue = [];
+    this._emitDraining = false;
   }
 
   async connect() {
     const inputId = String(this.room.roomId || '').trim();
     if (!/^\d+$/.test(inputId)) throw fatal('B 站房间号必须为纯数字');
     const cookie = this.cookieFor();
+    this._cookie = cookie;
 
     // 1. 房间信息（校验房间并拿到真实房号）
     let info;
@@ -325,10 +451,108 @@ class BilibiliConnector extends BaseConnector {
     if (ws) { try { ws.close(); } catch (_) { /* noop */ } }
   }
 
+  /** 查询用户头像：命中缓存直接返回，未命中合并进批量请求 */
+  _avatarOf(uid) {
+    const id = String(uid == null ? '' : uid).trim();
+    if (!/^\d+$/.test(id) || id === '0') return Promise.resolve('');
+    if (this._avatars.has(id)) return Promise.resolve(this._avatars.get(id));
+    if (this._avatarPending.has(id)) return this._avatarPending.get(id);
+    const p = new Promise((resolve) => {
+      this._avatarQueue.push({ id, resolve });
+      if (!this._avatarTimer) {
+        this._avatarTimer = setTimeout(() => {
+          this._avatarTimer = null;
+          this._flushAvatars();
+        }, AVATAR_BATCH_DELAY);
+      }
+    });
+    this._avatarPending.set(id, p);
+    return p;
+  }
+
+  _rememberAvatar(id, url) {
+    if (this._avatars.size >= AVATAR_CACHE_MAX) {
+      const oldest = this._avatars.keys().next().value;
+      if (oldest !== undefined) this._avatars.delete(oldest);
+    }
+    this._avatars.set(id, url);
+  }
+
+  async _flushAvatars() {
+    const queue = this._avatarQueue.splice(0, this._avatarQueue.length);
+    if (!queue.length) return;
+    const ids = Array.from(new Set(queue.map((q) => q.id)));
+    const found = new Map();
+    const cookie = this._cookie || (typeof this.cookieFor === 'function' ? this.cookieFor() : '');
+    for (let i = 0; i < ids.length; i += AVATAR_BATCH_MAX) {
+      const part = ids.slice(i, i + AVATAR_BATCH_MAX);
+      const got = await fetchAvatarBatch(part, cookie);
+      if (got) {
+        for (const [uid, url] of got) found.set(uid, url);
+      } else {
+        // 批量接口失败时退回头像卡片接口（限量并发，避免拖慢弹幕展示）
+        const limited = part.slice(0, 12);
+        const fallback = await Promise.all(limited.map((uid) => fetchAvatarSingle(uid, cookie)));
+        limited.forEach((uid, idx) => { if (fallback[idx]) found.set(uid, fallback[idx]); });
+      }
+    }
+    for (const item of queue) {
+      const url = found.get(item.id) || '';
+      this._rememberAvatar(item.id, url);
+      this._avatarPending.delete(item.id);
+      item.resolve(url);
+    }
+  }
+
+  /** 发出事件前补全头像：按到达顺序排队，未命中时最多等待 AVATAR_WAIT_MS 再发出 */
+  _emitWithAvatar(event) {
+    const uid = event && event.user ? String(event.user.id == null ? '' : event.user.id) : '';
+    if (event && event.user && /^https?:\/\//i.test(String(event.user.avatar || ''))) {
+      this.emitEvent(event);
+      return;
+    }
+    let wait;
+    if (this._avatars.has(uid)) {
+      wait = Promise.resolve(this._avatars.get(uid) || '');
+    } else if (!/^\d+$/.test(uid) || uid === '0') {
+      wait = Promise.resolve('');
+    } else {
+      let timer = null;
+      wait = Promise.race([
+        this._avatarOf(uid).catch(() => ''),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(''), AVATAR_WAIT_MS);
+          if (typeof timer.unref === 'function') timer.unref();
+        }),
+      ]).then((url) => { clearTimeout(timer); return url || ''; });
+    }
+    this._emitQueue.push({ event, wait });
+    if (!this._emitDraining) this._drainEmit();
+  }
+
+  /** 顺序发出事件，避免异步补头像打乱弹幕顺序 */
+  async _drainEmit() {
+    this._emitDraining = true;
+    try {
+      while (this._emitQueue.length) {
+        const item = this._emitQueue.shift();
+        const url = await item.wait;
+        if (item.event && item.event.user) item.event.user.avatar = url || '';
+        this.emitEvent(item.event);
+      }
+    } finally {
+      this._emitDraining = false;
+    }
+  }
+
   _handleCommand(msg) {
     const cmd = String(msg.cmd || '');
     const d = msg.data || {};
     const now = Date.now();
+    // 直接以本连接器调用时补全头像；被 APP 连接器借用时退回直接发出
+    const emitEvent = typeof this._emitWithAvatar === 'function'
+      ? (e) => this._emitWithAvatar(e)
+      : (e) => this.emitEvent(e);
 
     if (cmd === 'DANMU_MSG' || cmd.startsWith('DANMU_MSG:')) {
       const info = msg.info || [];
@@ -336,42 +560,68 @@ class BilibiliConnector extends BaseConnector {
       const u = Array.isArray(info[2]) ? info[2] : [];
       const medalArr = Array.isArray(info[3]) ? info[3] : [];
       const medal = medalArr[1] ? { name: String(medalArr[1]), level: Number(medalArr[0] || 0) } : null;
-      this.emitEvent({
+      // info[4][0] 为用户等级；info[7] 为舰队身份（B 站 guard_level：3 舰长 / 2 提督 / 1 总督）
+      const userLevel = Array.isArray(info[4]) ? Number(info[4][0]) || 0 : 0;
+      const guard = biliGuard(info[7]);
+      emitEvent({
         type: 'danmaku',
         content,
         ts: now,
-        user: { id: String(u[0] ?? ''), name: String(u[1] ?? '匿名用户'), level: Number(medalArr[0] ?? 0) || 0, medal },
+        user: { id: String(u[0] ?? ''), name: String(u[1] ?? '匿名用户'), level: userLevel, medal, guard },
       });
     } else if (cmd === 'SEND_GIFT') {
       const num = Math.max(1, Number(d.num || 1));
       const totalCoin = Number(d.total_coin || 0);
       const unit = totalCoin > 0 ? totalCoin / num / 1000 : Number(d.price || 0) / 1000;
-      this.emitEvent({
+      emitEvent({
         type: 'gift',
         content: `送出 ${d.giftName || '礼物'} ×${num}`,
         ts: now,
-        user: { id: String(d.uid ?? ''), name: String(d.uname ?? '匿名用户') },
+        user: { id: String(d.uid ?? ''), name: String(d.uname ?? '匿名用户'), guard: biliGuard(d.guard_level) },
         gift: { name: d.giftName || '礼物', count: num, unit: Math.max(0, unit) },
       });
+    } else if (cmd === 'SEND_GIFT_V2') {
+      // 新版礼物走 data.pb（base64 protobuf），可包含多条礼物；旧版 SEND_GIFT JSON 仍保留兼容
+      const parsed = decodeSendGiftV2(d.pb);
+      if (parsed) {
+        const guard = biliGuard(parsed.guardLevel);
+        for (const item of parsed.gifts) {
+          const num = Math.max(1, Number(item.num || 1));
+          const unit = (item.totalCoin > 0 ? item.totalCoin / num : item.price) / 1000;
+          emitEvent({
+            type: 'gift',
+            content: `送出 ${item.giftName || '礼物'} ×${num}`,
+            ts: now,
+            user: {
+              id: parsed.uid,
+              name: parsed.uname || '匿名用户',
+              avatar: parsed.face || '',
+              guard,
+              medal: parsed.medal,
+            },
+            gift: { name: item.giftName || '礼物', count: num, unit: Math.max(0, unit) },
+          });
+        }
+      }
     } else if (cmd === 'GUARD_BUY') {
       const num = Math.max(1, Number(d.num || 1));
-      this.emitEvent({
+      emitEvent({
         type: 'gift',
         content: `开通 ${d.gift_name || '大航海'} ×${num}`,
         ts: now,
-        user: { id: String(d.uid ?? ''), name: String(d.username ?? '匿名用户') },
+        user: { id: String(d.uid ?? ''), name: String(d.username ?? '匿名用户'), guard: biliGuard(d.guard_level) },
         gift: { name: d.gift_name || '大航海', count: num, unit: Number(d.price || 0) / 1000 },
       });
     } else if (cmd === 'INTERACT_WORD') {
       const msgType = Number(d.msg_type || 0);
-      const user = { id: String(d.uid ?? ''), name: String(d.uname ?? '匿名用户') };
-      if (msgType === 1) this.emitEvent({ type: 'enter', content: '进入直播间', user, ts: now });
-      else if (msgType === 2) this.emitEvent({ type: 'follow', content: '关注了主播', user, ts: now });
-      else if (msgType === 3) this.emitEvent({ type: 'share', content: '分享了直播间', user, ts: now });
+      const user = { id: String(d.uid ?? ''), name: String(d.uname ?? '匿名用户'), guard: biliGuard(d.guard_level) };
+      if (msgType === 1) emitEvent({ type: 'enter', content: '进入直播间', user, ts: now });
+      else if (msgType === 2) emitEvent({ type: 'follow', content: '关注了主播', user, ts: now });
+      else if (msgType === 3) emitEvent({ type: 'share', content: '分享了直播间', user, ts: now });
     } else if (cmd === 'LIKE_INFO_V3_UPDATE') {
       const count = Number(d.click_count || 0);
       if (count > 0) {
-        this.emitEvent({
+        emitEvent({
           type: 'like',
           count,
           content: `为主播点赞 ×${count}`,
@@ -381,11 +631,14 @@ class BilibiliConnector extends BaseConnector {
       }
     } else if (cmd === 'SUPER_CHAT_MESSAGE') {
       const u = d.user_info || {};
-      this.emitEvent({
+      const mi = d.medal_info || {};
+      const guardRaw = [d.guard_level, u.guard_level, mi.guard_level].find((v) => v != null);
+      const medal = mi.medal_name ? { name: String(mi.medal_name), level: Number(mi.medal_level || 0) } : null;
+      emitEvent({
         type: 'superchat',
         content: String(d.message || ''),
         ts: now,
-        user: { id: String(d.uid ?? ''), name: String(u.uname ?? '匿名用户') },
+        user: { id: String(d.uid ?? ''), name: String(u.uname ?? '匿名用户'), avatar: u.face || '', guard: biliGuard(guardRaw), medal },
         gift: { name: '醒目留言', count: 1, unit: Number(d.price || 0) / 1000 },
       });
     }
@@ -398,4 +651,4 @@ class BilibiliConnector extends BaseConnector {
   }
 }
 
-module.exports = { BilibiliConnector, encodePacket, decodePackets, wbiMixinKey, wbiSign };
+module.exports = { BilibiliConnector, encodePacket, decodePackets, wbiMixinKey, wbiSign, biliGuard, decodeSendGiftV2 };

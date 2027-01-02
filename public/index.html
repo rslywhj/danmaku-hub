@@ -224,8 +224,8 @@
                 <input type="range" id="optRadius" min="0" max="28" step="1" />
               </label>
               <label class="ctrl">
-                <span>单行最大宽度<b id="valWidth">640px</b></span>
-                <input type="range" id="optWidth" min="320" max="1100" step="20" />
+                <span>最大宽度<b id="valWidth">640px</b></span>
+                <input type="range" id="optWidth" min="240" max="1600" step="20" />
               </label>
               <label class="ctrl">
                 <span>同屏条数<b id="valMax">7 条</b></span>
@@ -237,6 +237,11 @@
               </label>
             </div>
             <div class="opt-row">
+              <div class="opt-item"><span class="opt-label">布局</span>
+                <div class="seg opt-seg" id="optLayout">
+                  <button data-val="stack">双行</button><button data-val="line">单行</button>
+                </div>
+              </div>
               <div class="opt-item"><span class="opt-label">对齐</span>
                 <div class="seg opt-seg" id="optAlign">
                   <button data-val="left">左</button><button data-val="center">中</button><button data-val="right">右</button>
