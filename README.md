@@ -34,13 +34,13 @@
 - **实时推送**：基于自实现的 RFC 6455 WebSocket 服务，新页面秒开快照，事件增量推送，统计 700ms 节流。
 - **OBS 透明浮层**：`/overlay` 页面透明背景，内置 5 套主题模板（玻璃 / 霓虹 / 气泡 / 极简 / 浅色），字号、背景透明度、圆角、最大宽度、单行/双行布局、对齐、位置、条数、停留时长、动画、平台角标均可调，可直接添加为 OBS 浏览器源；双行布局把「头像/平台角标/舰长/粉丝团/会员/昵称」放在第一行、弹幕正文放在第二行，信息多也不拥挤。
 - **所见即所得的浮层样式面板**：看板内点「浮层样式」即可选模板、拖滑块、勾选展示类型/平台、开关扩展信息，右侧 iframe 实时预览（按 OBS 画布比例缩小），一键复制 OBS 地址，保存后已打开的浮层即时生效。
-- **扩展信息按需展示**：头像、粉丝团（含等级）、舰长/提督/总督、会员、财富等级 5 项可独立开关，默认全部关闭，浮层保持清爽；头像由各平台消息直接解析（B 站弹幕包不含头像，会按 uid 批量查询名片并缓存），加载失败时回退首字母色块。
+- **扩展信息按需展示**：头像、粉丝团（含等级）、舰长/提督/总督、会员、财富等级 5 项可独立开关，默认全部关闭，浮层保持清爽；头像由各平台消息直接解析（B 站弹幕包不含头像，会按 uid 匿名查询名片接口并缓存），加载失败时回退首字母色块。
 - **舰长 / 提督 / 总督高亮**：B 站弹幕、礼物、醒目留言与进房/关注消息会识别大航海身份（`DANMU_MSG` 的 `info[7]`、`SEND_GIFT_V2` 的 sender `guard_level`、SC 的 `user_info.guard_level`），看板弹幕流与 OBS 浮层都会给整行加上对应配色的边框（舰长蓝 / 提督紫 / 总督金）并显示身份徽章，舰长发言在弹幕海里一眼可见。
 - **平台别名**：每个平台可自定义展示名（如 `bilibili` → 小破站、`douyin` → 抖音直播），看板房间卡、弹幕流、浮层角标统一生效；浮层也可用 URL 参数临时覆盖，便于同一台 OBS 放多套风格。
 - **接入方式灵活**：
   - `demo` 模拟弹幕：本地生成拟真事件（分平台话术、昵称、礼物目录、大额打赏用户），开箱即用；
   - `real` 真实连接：内置 7 个平台的真实弹幕协议实现（协议编解码全部自实现，零第三方依赖）：
-    - B 站：弹幕二进制协议（WBI 签名、token 认证、brotli/zlib 解包、心跳、命令映射、断线重连）；弹幕解析用户等级、粉丝团与 `info[7]` 大航海身份，按 uid 批量补全头像并缓存；礼物同时兼容旧版 JSON `SEND_GIFT` 与新版 `SEND_GIFT_V2`（`data.pb` base64 protobuf，含多礼物、舰长身份、粉丝团、实付金额）；
+    - B 站：弹幕二进制协议（WBI 签名、token 认证、brotli/zlib 解包、心跳、命令映射、断线重连）；弹幕解析用户等级、粉丝团与 `info[7]` 大航海身份，按 uid 匿名查询名片接口补全头像并缓存；礼物同时兼容旧版 JSON `SEND_GIFT` 与新版 `SEND_GIFT_V2`（`data.pb` base64 protobuf，含多礼物、舰长身份、粉丝团、实付金额）；
     - 抖音：页面取房号与 ttwid、本地 X-Bogus 签名、gzip + protobuf PushFrame、心跳与 ack；
     - 虎牙：Tars 协议订阅 `live:/chat:` 分组、命令 7/22 推送解析、人气与礼物（金豆换算）；
     - 斗鱼：STT 文本协议（689 包、loginreq/joingroup、45s 心跳、粘包拆分与 STT 转义）；
@@ -263,7 +263,7 @@ npm test             # 运行测试（独立临时端口与数据目录，不影
 
 - **B 站**：`get_info` 查房号/标题/开播状态 → `nav` 取 WBI 密钥（`wbi_img`，缓存 30 分钟）对 `getDanmuInfo` 做 WBI 签名（`wts` + `w_rid = md5(query + mixinKey)`，带 `web_location=444.8`，避免被风控 `-352`）→ 取 token 与弹幕服务器 → WebSocket `/sub` 发送 `op=7` 认证（已登录时 `uid` 取 Cookie 里的 `DedeUserID`，`buvid` 取 `buvid3`，否则会被服务器直接断开）→ 每 30 秒 `op=2` 心跳 → 解包 `op=5`（protover 2=zlib，3=brotli）→ 映射 `DANMU_MSG / SEND_GIFT / SEND_GIFT_V2 / GUARD_BUY / INTERACT_WORD / LIKE_INFO_V3_UPDATE / SUPER_CHAT_MESSAGE`。
   - `DANMU_MSG`：用户等级取 `info[4][0]`，粉丝团取 `info[3]`，大航海身份取 `info[7]`（B 站 `guard_level`：3 舰长 / 2 提督 / 1 总督，统一映射为内部 1/2/3）；
-  - 头像：弹幕包不含头像，连接器用 `api.vc.bilibili.com/account/v1/user/cards?uids=...` 按 uid 批量查询（约 60ms 聚合窗口、最多 50 个/批、结果缓存），失败时退回 `x/web-interface/card?mid=...`；事件按到达顺序排队发出，避免异步补头像打乱弹幕顺序；
+  - 头像：弹幕包不含头像，连接器用匿名请求 `https://api.bilibili.com/x/web-interface/card?mid=<uid>`（不带登录 Cookie，避免触发 412 风控）按 uid 查询 `data.card.face`，并发 6、结果缓存（上限 1500，失败 uid 冷却 10 分钟，遇到 `-799/-412/HTTP 412/429` 全局退避 30 秒）；事件按到达顺序排队发出，未命中缓存的弹幕最多等待 1.5 秒，避免异步补头像打乱弹幕顺序；
   - 礼物：平台已逐步把礼物改为 `SEND_GIFT_V2`（`data.pb` 为 base64 protobuf），连接器内置极简 protobuf 读取器解析发送者/头像/大航海/粉丝团与礼物条目（支持一条消息多个礼物、`num`、`price`、`total_coin`、`coin_type`、`timestamp`、`icon`），并保留旧版 JSON `SEND_GIFT` 兼容；
   - `SUPER_CHAT_MESSAGE` 同时带上 `user_info.face` 头像与 `guard_level`/`medal_info` 身份信息。
 - **抖音**：`live.douyin.com/<房间号>` 页面取真实 `roomId`、`ttwid`、开播状态 → 本地生成 `X-Bogus` 签名（13 段 k=v 取 md5 → 自定义字符表 + RC4）→ 连接 `webcast/im/push/v2` WebSocket（gzip + protobuf `PushFrame`）→ 每 10 秒 `hb` 心跳、按 `logId` 回 `ack` → 解析 `WebcastChatMessage / GiftMessage / MemberMessage / LikeMessage / SocialMessage / RoomUserSeqMessage`，礼物价格按 1 抖币 = 0.1 元换算，含粉丝团与财富等级。
@@ -374,7 +374,7 @@ curl -X POST http://127.0.0.1:8787/api/ingest \
 
 - 单元：
   - B 站协议包明文编解码、zlib/brotli 压缩多包粘连解码、6 类 B 站命令映射、WBI 签名（mixin key / 参数排序与过滤 / `w_rid` 计算）；
-  - B 站大航海身份识别（`info[7]` 3/2/1 → 舰长/提督/总督、对象形式 `guard_level`、用户等级与 `SEND_GIFT` / SC / `GUARD_BUY` 身份）、弹幕头像补全（顺序发出、命中缓存不重复请求、批量查询失败退回名片接口）；
+  - B 站大航海身份识别（`info[7]` 3/2/1 → 舰长/提督/总督、对象形式 `guard_level`、用户等级与 `SEND_GIFT` / SC / `GUARD_BUY` 身份）、弹幕头像补全（匿名名片接口、顺序发出、命中缓存不重复请求、失败冷却与限流退避）；
   - B 站 `SEND_GIFT_V2`：protobuf 字段解析（多送礼条目、数量、单价/实付总额、金币类型、礼物图标、发送者头像/大航海/粉丝团）与事件映射；
   - 事件模型字段收敛（含头像/舰长/会员等扩展字段）与金额计算、Store 去重/统计/礼物榜/热词/自适应分钟窗口、浮层配置（含 `layout` 双行/单行与 240–1600 宽度夹取）与平台别名归一化；
   - 平台注册表与连接器工厂（B 站 / 抖音 / 虎牙 / 斗鱼 / 小红书 / 快手 / 视频号 共 7 个平台支持 real，登录提示齐全；`app` 模式仅对抖音 / 快手开放，B 站选 `app` 会提示改用「从直播姬导入」+ 真实连接）；

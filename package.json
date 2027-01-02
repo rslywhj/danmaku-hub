@@ -1,6 +1,6 @@
 {
   "name": "danmaku-hub",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "description": "多平台直播弹幕聚合台：同时连接多个直播平台，统一弹幕、礼物、进场等事件并实时展示",
   "main": "server.js",

@@ -228,41 +228,36 @@ async function main() {
     assert.strictEqual(events[2].gift.unit, 30);
   });
 
-  await test('B 站头像批量查询：合并请求、缓存与失败兜底', async () => {
+  await test('B 站头像查询：匿名名片接口、并发缓存与限流退避', async () => {
     const conn = new BilibiliConnector({ platform: 'bilibili', roomId: '1', key: 'bilibili:1', options: {} }, {});
     const originalFetch = global.fetch;
     const calls = [];
     global.fetch = async (url) => {
       calls.push(String(url));
-      return {
-        ok: true,
-        json: async () => ({
-          code: 0,
-          data: [
-            { mid: 2001, face: 'https://example.com/2001.jpg' },
-            { mid: 2002, face: 'http://example.com/2002.jpg' },
-          ],
-        }),
-      };
+      const mid = (String(url).match(/mid=(\d+)/) || [])[1];
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: { card: { face: `https://example.com/${mid}.jpg` } } }) };
     };
     try {
-      const [a, b] = await Promise.all([conn._avatarOf('2001'), conn._avatarOf('2002')]);
+      const [a, b] = await Promise.all([conn._avatarOf('2001'), conn._avatarOf('2002'), conn._avatarOf('2001')]);
       assert.strictEqual(a, 'https://example.com/2001.jpg');
-      assert.strictEqual(b, 'http://example.com/2002.jpg');
-      assert.strictEqual(calls.length, 1);
-      assert.ok(calls[0].includes('uids=2001,2002'), calls[0]);
+      assert.strictEqual(b, 'https://example.com/2002.jpg');
+      assert.strictEqual(calls.length, 2);
+      assert.ok(calls.every((u) => u.includes('x/web-interface/card?mid=')), calls.join(' | '));
       // 命中缓存不再请求
       assert.strictEqual(await conn._avatarOf('2001'), 'https://example.com/2001.jpg');
-      assert.strictEqual(calls.length, 1);
-      // 批量接口失败时退回头像卡片接口
+      assert.strictEqual(calls.length, 2);
+      // 限流（-799）→ 当前返回空并进入退避，后续新 uid 不再发请求
       global.fetch = async (url) => {
         calls.push(String(url));
-        if (String(url).includes('user/cards')) return { ok: false, json: async () => ({}) };
-        return { ok: true, json: async () => ({ code: 0, data: { card: { face: 'https://example.com/2003.jpg' } } }) };
+        return { ok: true, status: 200, json: async () => ({ code: -799, message: '请求过于频繁' }) };
       };
-      assert.strictEqual(await conn._avatarOf('2003'), 'https://example.com/2003.jpg');
-      assert.ok(calls.some((u) => u.includes('user/cards') && u.includes('2003')));
-      assert.ok(calls.some((u) => u.includes('web-interface/card') && u.includes('mid=2003')));
+      assert.strictEqual(await conn._avatarOf('2003'), '');
+      const before = calls.length;
+      assert.strictEqual(await conn._avatarOf('2004'), '');
+      assert.strictEqual(calls.length, before);
+      // 已失败过的 uid 在冷却期内同样不再请求
+      assert.strictEqual(await conn._avatarOf('2003'), '');
+      assert.strictEqual(calls.length, before);
     } finally {
       global.fetch = originalFetch;
     }

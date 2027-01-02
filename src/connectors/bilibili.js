@@ -83,52 +83,35 @@ async function fetchJson(url, { cookie = '', timeout = 10000 } = {}) {
   return res.json();
 }
 
-// ---------------- 用户头像补全（弹幕包不含头像，按 uid 批量查询并缓存） ----------------
-const AVATAR_BATCH_MAX = 50;
-const AVATAR_BATCH_DELAY = 60;
-const AVATAR_WAIT_MS = 1200;
+// ---------------- 用户头像补全（弹幕包不含头像，按 uid 查询名片并缓存） ----------------
+const AVATAR_CONCURRENCY = 6;
+const AVATAR_WAIT_MS = 1500;
 const AVATAR_CACHE_MAX = 1500;
+const AVATAR_FAIL_TTL = 10 * 60 * 1000;
+const AVATAR_BACKOFF_MS = 30 * 1000;
 
 function pickAvatarUrl(raw) {
   const url = String(raw == null ? '' : raw).trim();
   return /^https?:\/\//i.test(url) ? url : '';
 }
 
-/** 批量查询用户名片：成功返回 Map<uid, face>，失败返回 null（调用方走兜底） */
-async function fetchAvatarBatch(uids, cookie) {
-  if (!uids.length) return new Map();
-  try {
-    const res = await fetch(`https://api.vc.bilibili.com/account/v1/user/cards?uids=${uids.map(encodeURIComponent).join(',')}`, {
-      headers: { 'User-Agent': UA, Referer: 'https://live.bilibili.com/', ...(cookie ? { Cookie: cookie } : {}) },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    if (Number(json.code) !== 0 || !Array.isArray(json.data)) return null;
-    const out = new Map();
-    for (const card of json.data) {
-      const mid = card && card.mid != null ? String(card.mid) : '';
-      const face = pickAvatarUrl(card && card.face);
-      if (mid && face) out.set(mid, face);
-    }
-    return out;
-  } catch (_) {
-    return null;
-  }
-}
-
-async function fetchAvatarSingle(uid, cookie) {
+/**
+ * 查询单个用户名片（匿名即可，不带 Cookie，避免账号登录态触发接口 412 风控）。
+ * 返回 { url, limited }：limited=true 表示被限流（-799/-412/429），调用方进入短暂退避。
+ */
+async function fetchAvatarSingle(uid) {
   try {
     const res = await fetch(`https://api.bilibili.com/x/web-interface/card?mid=${encodeURIComponent(uid)}`, {
-      headers: { 'User-Agent': UA, Referer: 'https://live.bilibili.com/', ...(cookie ? { Cookie: cookie } : {}) },
-      signal: AbortSignal.timeout(6000),
+      headers: { 'User-Agent': UA, Referer: 'https://live.bilibili.com/' },
+      signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return '';
+    if (!res.ok) return { url: '', limited: res.status === 412 || res.status === 429 };
     const json = await res.json();
-    if (Number(json.code) !== 0) return '';
-    return pickAvatarUrl(json.data && json.data.card && json.data.card.face);
+    const code = Number(json.code);
+    if (code !== 0) return { url: '', limited: code === -799 || code === -412 };
+    return { url: pickAvatarUrl(json.data && json.data.card && json.data.card.face), limited: false };
   } catch (_) {
-    return '';
+    return { url: '', limited: false };
   }
 }
 
@@ -262,11 +245,12 @@ class BilibiliConnector extends BaseConnector {
     this.manualClose = false;
     this.connectResolve = null;
     this.connectReject = null;
-    this._cookie = '';
     this._avatars = new Map();
     this._avatarPending = new Map();
+    this._avatarFailedAt = new Map();
     this._avatarQueue = [];
-    this._avatarTimer = null;
+    this._avatarActive = 0;
+    this._avatarBackoffUntil = 0;
     this._emitQueue = [];
     this._emitDraining = false;
   }
@@ -275,7 +259,6 @@ class BilibiliConnector extends BaseConnector {
     const inputId = String(this.room.roomId || '').trim();
     if (!/^\d+$/.test(inputId)) throw fatal('B 站房间号必须为纯数字');
     const cookie = this.cookieFor();
-    this._cookie = cookie;
 
     // 1. 房间信息（校验房间并拿到真实房号）
     let info;
@@ -451,20 +434,20 @@ class BilibiliConnector extends BaseConnector {
     if (ws) { try { ws.close(); } catch (_) { /* noop */ } }
   }
 
-  /** 查询用户头像：命中缓存直接返回，未命中合并进批量请求 */
+  /** 查询用户头像：命中缓存直接返回；未命中进入并发受限的查询队列（失败短暂缓存并退避） */
   _avatarOf(uid) {
     const id = String(uid == null ? '' : uid).trim();
     if (!/^\d+$/.test(id) || id === '0') return Promise.resolve('');
     if (this._avatars.has(id)) return Promise.resolve(this._avatars.get(id));
+    if (this._avatarFailedAt.has(id)) {
+      if (Date.now() - this._avatarFailedAt.get(id) < AVATAR_FAIL_TTL) return Promise.resolve('');
+      this._avatarFailedAt.delete(id);
+    }
     if (this._avatarPending.has(id)) return this._avatarPending.get(id);
+    if (Date.now() < this._avatarBackoffUntil) return Promise.resolve('');
     const p = new Promise((resolve) => {
       this._avatarQueue.push({ id, resolve });
-      if (!this._avatarTimer) {
-        this._avatarTimer = setTimeout(() => {
-          this._avatarTimer = null;
-          this._flushAvatars();
-        }, AVATAR_BATCH_DELAY);
-      }
+      this._drainAvatars();
     });
     this._avatarPending.set(id, p);
     return p;
@@ -478,29 +461,43 @@ class BilibiliConnector extends BaseConnector {
     this._avatars.set(id, url);
   }
 
-  async _flushAvatars() {
-    const queue = this._avatarQueue.splice(0, this._avatarQueue.length);
-    if (!queue.length) return;
-    const ids = Array.from(new Set(queue.map((q) => q.id)));
-    const found = new Map();
-    const cookie = this._cookie || (typeof this.cookieFor === 'function' ? this.cookieFor() : '');
-    for (let i = 0; i < ids.length; i += AVATAR_BATCH_MAX) {
-      const part = ids.slice(i, i + AVATAR_BATCH_MAX);
-      const got = await fetchAvatarBatch(part, cookie);
-      if (got) {
-        for (const [uid, url] of got) found.set(uid, url);
-      } else {
-        // 批量接口失败时退回头像卡片接口（限量并发，避免拖慢弹幕展示）
-        const limited = part.slice(0, 12);
-        const fallback = await Promise.all(limited.map((uid) => fetchAvatarSingle(uid, cookie)));
-        limited.forEach((uid, idx) => { if (fallback[idx]) found.set(uid, fallback[idx]); });
-      }
+  _rememberAvatarFailure(id) {
+    if (this._avatarFailedAt.size >= AVATAR_CACHE_MAX) {
+      const oldest = this._avatarFailedAt.keys().next().value;
+      if (oldest !== undefined) this._avatarFailedAt.delete(oldest);
     }
-    for (const item of queue) {
-      const url = found.get(item.id) || '';
-      this._rememberAvatar(item.id, url);
-      this._avatarPending.delete(item.id);
-      item.resolve(url);
+    this._avatarFailedAt.set(id, Date.now());
+  }
+
+  _drainAvatars() {
+    while (this._avatarActive < AVATAR_CONCURRENCY && this._avatarQueue.length) {
+      const item = this._avatarQueue.shift();
+      if (Date.now() < this._avatarBackoffUntil) {
+        this._avatarPending.delete(item.id);
+        this._rememberAvatarFailure(item.id);
+        item.resolve('');
+        continue;
+      }
+      this._avatarActive++;
+      fetchAvatarSingle(item.id).then((res) => {
+        this._avatarActive--;
+        this._avatarPending.delete(item.id);
+        if (res.url) {
+          this._rememberAvatar(item.id, res.url);
+          this._avatarFailedAt.delete(item.id);
+        } else {
+          this._rememberAvatarFailure(item.id);
+          if (res.limited) this._avatarBackoffUntil = Date.now() + AVATAR_BACKOFF_MS;
+        }
+        item.resolve(res.url || '');
+        this._drainAvatars();
+      }, () => {
+        this._avatarActive--;
+        this._avatarPending.delete(item.id);
+        this._rememberAvatarFailure(item.id);
+        item.resolve('');
+        this._drainAvatars();
+      });
     }
   }
 
