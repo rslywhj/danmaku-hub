@@ -184,38 +184,102 @@ function parseImage(buf) {
   return url;
 }
 
-/** 解析 User 消息：[id, nickName, Level, AvatarThumb, FansClub] */
+/**
+ * 解析 User 消息：
+ *  1 id、3 nickName、6 旧版用户等级、9 AvatarThumb、21 BadgeImageList（荣誉等级徽章）、
+ *  23 PayGrade（财富等级，字段 6 = level）、24 FansClub（粉丝团）
+ */
 function parseUser(buf) {
   const out = { id: '', name: '', level: 0, avatar: '', medal: null };
   if (!buf || !buf.length) return out;
+  let legacyLevel = 0;
+  let honorLevel = 0;
   try {
     eachField(buf, (field, wire, r) => {
       if (field === 1 && wire === 0) out.id = String(r.readVarint());
       else if (field === 3 && wire === 2) out.name = r.readString().slice(0, 40);
-      else if (field === 6 && wire === 0) out.level = Math.max(0, Math.min(999, r.readInt()));
+      else if (field === 6 && wire === 0) legacyLevel = r.readInt();
       else if (field === 9 && wire === 2) out.avatar = parseImage(r.readBytes());
-      else if (field === 24 && wire === 2) out.medal = parseFansClub(r.readBytes());
+      else if (field === 21 && wire === 2) {
+        const lv = parseHonorLevel(r.readBytes());
+        if (lv > 0) honorLevel = lv;
+      } else if (field === 23 && wire === 2) {
+        const lv = parsePayGradeLevel(r.readBytes());
+        if (lv > 0) out.level = lv;
+      } else if (field === 24 && wire === 2) {
+        out.medal = parseFansClub(r.readBytes());
+      }
     });
   } catch (_) { /* 容错 */ }
+  if (!out.level) out.level = Math.max(0, Math.min(999, legacyLevel || honorLevel));
   return out;
 }
 
-/** FansClub 取 1 级嵌套 FansClubData{clubName=1, level=2, status=3} */
+/** PayGrade{ level = 6 } 财富等级（当前抖音直播真实数据主来源，实测 User 字段 6 大多为空） */
+function parsePayGradeLevel(buf) {
+  let level = 0;
+  try {
+    eachField(buf, (field, wire, r) => {
+      if (field === 6 && wire === 0) level = r.readInt();
+    });
+  } catch (_) { /* 容错 */ }
+  return Math.max(0, Math.min(999, level));
+}
+
+/** 荣誉等级徽章：BadgeImageList 条目 { 8: { 3: level, 4: 描述 } } */
+function parseHonorLevel(buf) {
+  let level = 0;
+  try {
+    eachField(buf, (field, wire, r) => {
+      if (field !== 8 || wire !== 2) return;
+      eachField(r.readBytes(), (f2, w2, r2) => {
+        if (f2 === 3 && w2 === 0) level = r2.readInt();
+      });
+    });
+  } catch (_) { /* 容错 */ }
+  return Math.max(0, Math.min(999, level));
+}
+
+/**
+ * FansClub{ data = 1: FansClubData{ clubName = 1, level = 2, userFansClubStatus = 3, badge = 4, anchorId = 6 },
+ *           preferData = 2: map<anchorId, FansClubData> }
+ * 实测粉丝团成员的 FansClubData 常只有 level / status / badge / anchorId，不再下发 clubName，
+ * 因此 clubName 缺失时用「粉丝团」兜底；等级为 0 或未加入（无 level 且 status 为 0）视为无粉丝团。
+ */
 function parseFansClub(buf) {
+  const readData = (dataBuf) => {
+    let name = '';
+    let level = 0;
+    let hasLevel = false;
+    let status = 0;
+    try {
+      eachField(dataBuf, (field, wire, r) => {
+        if (field === 1 && wire === 2) name = r.readString().slice(0, 12);
+        else if (field === 2 && wire === 0) { level = r.readInt(); hasLevel = true; }
+        else if (field === 3 && wire === 0) status = r.readInt();
+      });
+    } catch (_) { /* 容错 */ }
+    if (hasLevel) {
+      if (level <= 0) return null;
+    } else if (!name || status === 0) {
+      return null;
+    }
+    return { name: name || '粉丝团', level: Math.max(0, Math.min(999, level)) };
+  };
   let medal = null;
   try {
     eachField(buf, (field, wire, r) => {
-      if (field !== 1 || wire !== 2) return;
-      let name = '';
-      let level = 0;
-      let status = 0;
-      eachField(r.readBytes(), (f2, w2, r2) => {
-        if (f2 === 1 && w2 === 2) name = r2.readString().slice(0, 12);
-        else if (f2 === 2 && w2 === 0) level = r2.readInt();
-        else if (f2 === 3 && w2 === 0) status = r2.readInt();
-      });
-      // status: 0 无 / 1 审核中 / 2 正常
-      if (name && status !== 0) medal = { name, level: Math.max(0, Math.min(999, level)) };
+      if (field === 1 && wire === 2) {
+        const m = readData(r.readBytes());
+        if (m && !medal) medal = m;
+      } else if (field === 2 && wire === 2) {
+        // preferData：每个 entry 的 value(字段 2) 是一个 FansClubData，取等级最高的
+        eachField(r.readBytes(), (mf, mw, mr) => {
+          if (mw !== 2) return;
+          const m = readData(mr.readBytes());
+          if (m && (!medal || m.level > medal.level)) medal = m;
+        });
+      }
     });
   } catch (_) { /* 容错 */ }
   return medal;
@@ -488,6 +552,8 @@ module.exports = {
   parseRoomPage,
   parseUser,
   parseFansClub,
+  parsePayGradeLevel,
+  parseHonorLevel,
   parseGiftMessage,
   decodePushFrame,
 };

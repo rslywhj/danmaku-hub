@@ -559,21 +559,60 @@ async function main() {
     assert.strictEqual(page.status, 2);
     assert.strictEqual(douyin.parseRoomPage('<html></html>').roomId, '');
 
-    // 用户 / 粉丝团
+    // 用户 / 财富等级（PayGrade）/ 粉丝团（FansClub）：字段号与真实抓包一致
     const user = new ProtoWriter()
       .varintField(1, 1001n)
       .stringField(3, '抖音观众')
-      .varintField(6, 15)
+      .varintField(6, 15) // 旧版 User.Level，仅作兜底
       .bytesField(9, new ProtoWriter().stringField(1, 'https://p/avatar.png').toBuffer())
+      .bytesField(21, new ProtoWriter().bytesField(8, new ProtoWriter()
+        .varintField(3, 18).toBuffer()).toBuffer()) // 荣誉等级徽章
+      .bytesField(23, new ProtoWriter().varintField(6, 24).bytesField(19,
+        new ProtoWriter().stringField(1, 'https://p/level.png').toBuffer()).toBuffer()) // 财富等级 24
       .bytesField(24, new ProtoWriter().bytesField(1, new ProtoWriter()
-        .stringField(1, '粉丝团A').varintField(2, 7).varintField(3, 2).toBuffer()).toBuffer())
+        .varintField(2, 3).varintField(3, 1).bytesField(4, Buffer.from('badge')).toBuffer()).toBuffer())
       .toBuffer();
     const u = douyin.parseUser(user);
     assert.strictEqual(u.id, '1001');
     assert.strictEqual(u.name, '抖音观众');
-    assert.strictEqual(u.level, 15);
+    assert.strictEqual(u.level, 24, '财富等级取 PayGrade(23).level(6)，而非 User.Level(6)');
     assert.strictEqual(u.avatar, 'https://p/avatar.png');
-    assert.deepStrictEqual(u.medal, { name: '粉丝团A', level: 7 });
+    assert.deepStrictEqual(u.medal, { name: '粉丝团', level: 3 }, '粉丝团无 clubName 时以「粉丝团」兜底');
+
+    // 兼容旧结构：clubName 存在时保留名称；无 PayGrade 时退回荣誉等级徽章 / 旧版 Level
+    const legacyUser = new ProtoWriter()
+      .varintField(1, 1002n)
+      .stringField(3, '老用户')
+      .bytesField(24, new ProtoWriter().bytesField(1, new ProtoWriter()
+        .stringField(1, '粉丝团A').varintField(2, 7).varintField(3, 2).toBuffer()).toBuffer())
+      .toBuffer();
+    const lu = douyin.parseUser(legacyUser);
+    assert.strictEqual(lu.level, 0);
+    assert.deepStrictEqual(lu.medal, { name: '粉丝团A', level: 7 });
+
+    const honorUser = new ProtoWriter()
+      .varintField(1, 1003n)
+      .stringField(3, '荣誉观众')
+      .bytesField(21, new ProtoWriter().bytesField(8, new ProtoWriter().varintField(3, 18).toBuffer()).toBuffer())
+      .bytesField(24, new ProtoWriter().bytesField(1, new ProtoWriter()
+        .bytesField(4, Buffer.from('only-badge')).toBuffer()).toBuffer())
+      .toBuffer();
+    const hu = douyin.parseUser(honorUser);
+    assert.strictEqual(hu.level, 18, '缺少 PayGrade 时以荣誉等级兜底');
+    assert.strictEqual(hu.medal, null, '未加入粉丝团（无等级）不显示粉丝团');
+
+    // preferData：多个粉丝团时取等级最高的一条
+    const preferUser = new ProtoWriter()
+      .varintField(1, 1004n)
+      .stringField(3, '多团用户')
+      .bytesField(24, new ProtoWriter()
+        .bytesField(1, new ProtoWriter().varintField(2, 2).varintField(3, 1).toBuffer())
+        .bytesField(2, new ProtoWriter().varintField(1, 9n)
+          .bytesField(2, new ProtoWriter().stringField(1, '主播粉丝团').varintField(2, 11).varintField(3, 1).toBuffer()).toBuffer())
+        .toBuffer())
+      .toBuffer();
+    const pu = douyin.parseUser(preferUser);
+    assert.deepStrictEqual(pu.medal, { name: '主播粉丝团', level: 11 });
 
     // 礼物消息
     const giftMsg = new ProtoWriter()
