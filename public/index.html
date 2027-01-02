@@ -231,10 +231,13 @@
                 <span>同屏条数<b id="valMax">7 条</b></span>
                 <input type="range" id="optMax" min="1" max="15" step="1" />
               </label>
-              <label class="ctrl">
+              <div class="ctrl">
                 <span>停留时长<b id="valTtl">16 秒</b></span>
-                <input type="range" id="optTtl" min="3000" max="60000" step="1000" />
-              </label>
+                <div class="ttl-row">
+                  <input type="range" id="optTtl" min="3000" max="60000" step="1000" />
+                  <label class="ttl-perm" title="开启后消息不会自动消失，仅在超过同屏条数时挤出最旧的一条"><input type="checkbox" id="optTtlPerm" /><span>永久</span></label>
+                </div>
+              </div>
             </div>
             <div class="opt-row">
               <div class="opt-item"><span class="opt-label">布局</span>

@@ -1512,7 +1512,7 @@ Content-Type: application/json
     els.optRadius.value = o.radius;
     els.optWidth.value = o.width;
     els.optMax.value = o.max;
-    els.optTtl.value = o.ttl;
+    els.optTtl.value = o.ttl > 0 ? o.ttl : FALLBACK_OVERLAY.ttl;
     syncStyleControls();
     updateOverlayUrl();
   }
@@ -1526,7 +1526,11 @@ Content-Type: application/json
     els.valRadius.textContent = `${o.radius}px`;
     els.valWidth.textContent = `${o.width}px`;
     els.valMax.textContent = `${o.max} 条`;
-    els.valTtl.textContent = `${Math.round(o.ttl / 1000)} 秒`;
+    const ttlPerm = o.ttl === 0;
+    els.optTtlPerm.checked = ttlPerm;
+    els.optTtl.disabled = ttlPerm;
+    if (!ttlPerm) els.optTtl.value = o.ttl;
+    els.valTtl.textContent = ttlPerm ? '永久' : `${Math.round(o.ttl / 1000)} 秒`;
     for (const btn of $$('button', els.optLayout)) btn.classList.toggle('active', btn.dataset.val === o.layout);
     for (const btn of $$('button', els.optAlign)) btn.classList.toggle('active', btn.dataset.val === o.align);
     for (const btn of $$('button', els.optPos)) btn.classList.toggle('active', btn.dataset.val === o.position);
@@ -1713,6 +1717,13 @@ Content-Type: application/json
         onDraftChange();
       });
     }
+
+    els.optTtlPerm.addEventListener('change', () => {
+      if (!state.styleDraft) return;
+      const o = state.styleDraft.overlay;
+      o.ttl = els.optTtlPerm.checked ? 0 : (Number(els.optTtl.value) || FALLBACK_OVERLAY.ttl);
+      onDraftChange();
+    });
 
     els.optBadge.addEventListener('change', () => {
       if (!state.styleDraft) return;
@@ -1987,6 +1998,7 @@ Content-Type: application/json
     els.optWidth = $('#optWidth');
     els.optMax = $('#optMax');
     els.optTtl = $('#optTtl');
+    els.optTtlPerm = $('#optTtlPerm');
     els.valSize = $('#valSize');
     els.valBg = $('#valBg');
     els.valRadius = $('#valRadius');

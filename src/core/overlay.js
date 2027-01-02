@@ -71,6 +71,12 @@ function clampNum(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+/** 停留时长：显式 0 表示永久停留（不自动消失），其余夹取到 3000–120000 毫秒 */
+function normalizeTtl(value, fallback) {
+  if (value === 0 || value === '0') return 0;
+  return Math.round(clampNum(value, 3000, 120000, fallback));
+}
+
 function normalizeTypes(value, fallback) {
   const raw = Array.isArray(value) ? value : (typeof value === 'string' ? value.split(',') : []);
   const picked = OVERLAY_TYPE_IDS.filter((id) => raw.map((v) => String(v).trim()).includes(id));
@@ -117,7 +123,7 @@ function normalizeOverlay(input, base) {
     align: ALIGN_IDS.includes(pick('align')) ? pick('align') : b.align,
     position: POSITION_IDS.includes(pick('position')) ? pick('position') : b.position,
     max: Math.round(clampNum(pick('max'), 1, 20, b.max)),
-    ttl: Math.round(clampNum(pick('ttl'), 3000, 120000, b.ttl)),
+    ttl: normalizeTtl(pick('ttl'), b.ttl),
     anim: ANIM_IDS.includes(pick('anim')) ? pick('anim') : b.anim,
     badge: typeof pick('badge') === 'boolean' ? pick('badge') : b.badge !== false,
     types: normalizeTypes(pick('types'), b.types),

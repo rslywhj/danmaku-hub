@@ -350,6 +350,9 @@ async function main() {
     assert.strictEqual(cfg.anim, OVERLAY_DEFAULTS.anim);
     assert.strictEqual(cfg.max, 20);
     assert.strictEqual(cfg.ttl, 3000);
+    assert.strictEqual(normalizeOverlay({ ttl: 0 }, OVERLAY_DEFAULTS).ttl, 0, 'ttl=0 表示永久停留');
+    assert.strictEqual(normalizeOverlay({ ttl: '0' }, OVERLAY_DEFAULTS).ttl, 0);
+    assert.strictEqual(normalizeOverlay({ ttl: -1 }, OVERLAY_DEFAULTS).ttl, 3000);
     assert.strictEqual(cfg.width, 1600);
     assert.strictEqual(cfg.layout, OVERLAY_DEFAULTS.layout);
     assert.strictEqual(normalizeOverlay({ layout: 'line' }, OVERLAY_DEFAULTS).layout, 'line');
@@ -1746,10 +1749,15 @@ async function main() {
       assert.strictEqual(patch.data.overlay.size, 28);
       assert.strictEqual(patch.data.overlay.theme, 'neon');
       assert.strictEqual(patch.data.platformAliases.bilibili, '小破站');
+      // 停留时长支持「永久」：ttl=0 应被原样保存而不是夹回 3000
+      const permPatch = await api('PATCH', '/api/settings', { overlay: { ttl: 0 } });
+      assert.strictEqual(permPatch.status, 200);
+      assert.strictEqual(permPatch.data.overlay.ttl, 0);
 
       // 写盘 + 快照下发
       const saved = JSON.parse(fs.readFileSync(path.join(tmpDir, 'config.json'), 'utf8'));
       assert.strictEqual(saved.overlay.theme, 'neon');
+      assert.strictEqual(saved.overlay.ttl, 0);
       assert.strictEqual(saved.overlay.size, 28);
       assert.strictEqual(saved.platformAliases.kuaishou, '老铁');
       const state = await api('GET', '/api/state');

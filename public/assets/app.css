@@ -639,6 +639,12 @@ svg { display: block; }
 .ctrl span { display: flex; justify-content: space-between; align-items: baseline; font-size: 11.5px; color: var(--muted); }
 .ctrl b { font-family: var(--mono); font-size: 11px; font-weight: 500; color: var(--text-2); }
 .ctrl input[type="range"] { width: 100%; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.ttl-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ttl-row input[type="range"] { flex: 1; width: auto; min-width: 0; }
+.ttl-row input[type="range"]:disabled { opacity: 0.4; cursor: not-allowed; }
+.ttl-perm { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: 11px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.ttl-perm input { width: 13px; height: 13px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.ttl-perm span { display: inline; font-size: 11px; color: inherit; line-height: 1; }
 
 .opt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 2px; }
 .opt-item { display: flex; align-items: center; gap: 7px; }

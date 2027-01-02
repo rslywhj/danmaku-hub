@@ -75,7 +75,7 @@
       align: ALIGN_IDS.includes(pick('align')) ? pick('align') : b.align,
       position: POS_IDS.includes(pick('position')) ? pick('position') : b.position,
       max: Math.round(num(pick('max'), 1, 20, b.max)),
-      ttl: Math.round(num(pick('ttl'), 3000, 120000, b.ttl)),
+      ttl: (pick('ttl') === 0 || pick('ttl') === '0') ? 0 : Math.round(num(pick('ttl'), 3000, 120000, b.ttl)),
       anim: ANIM_IDS.includes(pick('anim')) ? pick('anim') : b.anim,
       badge,
       types: types.length ? types : b.types.slice(),
@@ -98,7 +98,12 @@
     const pos = params.get('pos') || params.get('position');
     if (pos && POS_IDS.includes(pos)) cfg.position = pos;
     if (has('max')) cfg.max = Math.round(num(params.get('max'), 1, 20, cfg.max));
-    if (has('ttl')) cfg.ttl = Math.round(num(params.get('ttl'), 3000, 120000, cfg.ttl));
+    if (has('ttl')) {
+      const raw = String(params.get('ttl')).trim().toLowerCase();
+      cfg.ttl = (raw === '0' || raw === 'forever' || raw === 'perm')
+        ? 0
+        : Math.round(num(raw, 3000, 120000, cfg.ttl));
+    }
     if (has('anim') && ANIM_IDS.includes(params.get('anim'))) cfg.anim = params.get('anim');
     if (has('badge')) {
       cfg.badge = !['0', 'false', 'off', 'no'].includes(String(params.get('badge')).toLowerCase());
@@ -358,7 +363,19 @@
         trimRows();
       }, 480);
     };
-    setTimeout(remove, cfg.ttl);
+    // ttl 为 0 表示永久停留：不设定时器，只会在超过同屏条数时被新消息挤出
+    row._scheduleRemove = (ms) => {
+      if (row._timer) { clearTimeout(row._timer); row._timer = null; }
+      if (ms > 0) row._timer = setTimeout(remove, ms);
+    };
+    row._scheduleRemove(cfg.ttl);
+  }
+
+  /** 停留时长配置变化时，同步已显示行的移除计时 */
+  function rescheduleRows(ms) {
+    for (const row of Array.from(stage.children)) {
+      if (typeof row._scheduleRemove === 'function') row._scheduleRemove(ms);
+    }
   }
 
   function reset() {
@@ -374,8 +391,10 @@
       savedAliases = { ...settings.platformAliases };
     }
     if (!previewActive && settings.overlay && typeof settings.overlay === 'object') {
+      const prevTtl = cfg.ttl;
       cfg = applyUrlOverrides(normalize(settings.overlay, DEFAULTS));
       applyConfig();
+      if (cfg.ttl !== prevTtl) rescheduleRows(cfg.ttl);
     }
     refreshRows();
   }
@@ -485,8 +504,10 @@
     if (!data || data.type !== 'danmaku-hub:preview') return;
     previewActive = true;
     if (data.overlay) {
+      const prevTtl = cfg.ttl;
       cfg = normalize(data.overlay, DEFAULTS);
       applyConfig();
+      if (cfg.ttl !== prevTtl) rescheduleRows(cfg.ttl);
     }
     if (data.platformAliases && typeof data.platformAliases === 'object') {
       previewAliases = {};
