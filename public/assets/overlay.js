@@ -283,26 +283,45 @@
       return s;
     };
 
-    if (ev.type === 'gift' || ev.type === 'superchat') {
-      row.classList.add(ev.type);
+    if (ev.type === 'superchat') {
+      // 醒目留言：独立卡片样式 + 金额等级，与普通弹幕明显区分
+      row.classList.add('superchat');
+      const value = scValue(ev);
+      row.classList.add(`sc-tier-${scTier(value)}`);
       head.appendChild(nameOf());
+      const tag = document.createElement('span');
+      tag.className = 'o-sc-tag';
+      tag.textContent = '醒目留言';
+      head.appendChild(tag);
       const text = document.createElement('span');
       text.className = 'o-text';
-      if (ev.type === 'gift') {
-        const g = ev.gift || {};
-        text.appendChild(document.createTextNode('送出 '));
-        const gn = document.createElement('span');
-        gn.className = 'o-gift-name';
-        gn.textContent = g.name || '礼物';
-        text.appendChild(gn);
-        text.appendChild(document.createTextNode(` ×${g.count || 1}`));
-      } else {
-        text.textContent = `醒目留言${ev.content ? `：${ev.content}` : ''}`;
-      }
+      text.textContent = String(ev.content == null || ev.content === '' ? '发送了醒目留言' : ev.content);
       main.appendChild(text);
       const val = document.createElement('span');
       val.className = 'o-val';
-      const value = ev.gift ? (ev.gift.value != null ? ev.gift.value : (ev.gift.unit || 0) * (ev.gift.count || 1)) : 0;
+      val.textContent = `¥${Math.round(value * 100) / 100}`;
+      main.appendChild(val);
+      row.appendChild(head);
+      row.appendChild(main);
+      return row;
+    }
+
+    if (ev.type === 'gift') {
+      row.classList.add('gift');
+      head.appendChild(nameOf());
+      const g = ev.gift || {};
+      const text = document.createElement('span');
+      text.className = 'o-text';
+      text.appendChild(document.createTextNode('送出 '));
+      const gn = document.createElement('span');
+      gn.className = 'o-gift-name';
+      gn.textContent = g.name || '礼物';
+      text.appendChild(gn);
+      text.appendChild(document.createTextNode(` ×${g.count || 1}`));
+      main.appendChild(text);
+      const val = document.createElement('span');
+      val.className = 'o-val';
+      const value = g.value != null ? g.value : (g.unit || 0) * (g.count || 1);
       val.textContent = `¥${Math.round(value * 100) / 100}`;
       main.appendChild(val);
       row.appendChild(head);
@@ -349,8 +368,36 @@
     hint.classList.toggle('hide', stage.children.length > 0);
   }
 
+  /* ---------------- 醒目留言（SC）：金额与停留时长 ---------------- */
+
+  const SC_EXTRA_MS = 5000;
+  const SC_PER_YUAN_MS = 300;
+  const SC_MAX_MS = 15 * 60 * 1000;
+
+  function scValue(ev) {
+    const g = (ev && ev.gift) || {};
+    const raw = g.value != null ? Number(g.value) : Number(g.unit || 0) * Number(g.count || 1);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+
+  function scTier(value) {
+    if (value >= 1000) return 4;
+    if (value >= 200) return 3;
+    if (value >= 50) return 2;
+    return 1;
+  }
+
+  /** 普通消息按配置 ttl；醒目留言至少停留双倍时长，并随金额递增，上限 15 分钟；ttl=0 永久时同样永久 */
+  function displayMsFor(ev) {
+    const base = cfg.ttl;
+    if (!ev || ev.type !== 'superchat' || base === 0) return base;
+    const extra = SC_EXTRA_MS + Math.round(scValue(ev) * SC_PER_YUAN_MS);
+    return Math.min(SC_MAX_MS, Math.max(base * 2, base + extra));
+  }
+
   function pushRow(ev) {
     const row = createRow(ev);
+    row._ev = ev;
     stage.appendChild(row);
     trimRows();
     let removed = false;
@@ -368,13 +415,13 @@
       if (row._timer) { clearTimeout(row._timer); row._timer = null; }
       if (ms > 0) row._timer = setTimeout(remove, ms);
     };
-    row._scheduleRemove(cfg.ttl);
+    row._scheduleRemove(displayMsFor(ev));
   }
 
-  /** 停留时长配置变化时，同步已显示行的移除计时 */
-  function rescheduleRows(ms) {
+  /** 停留时长配置变化时，同步已显示行的移除计时（醒目留言按各自金额重新计算） */
+  function rescheduleRows() {
     for (const row of Array.from(stage.children)) {
-      if (typeof row._scheduleRemove === 'function') row._scheduleRemove(ms);
+      if (typeof row._scheduleRemove === 'function') row._scheduleRemove(displayMsFor(row._ev));
     }
   }
 
@@ -394,7 +441,7 @@
       const prevTtl = cfg.ttl;
       cfg = applyUrlOverrides(normalize(settings.overlay, DEFAULTS));
       applyConfig();
-      if (cfg.ttl !== prevTtl) rescheduleRows(cfg.ttl);
+      if (cfg.ttl !== prevTtl) rescheduleRows();
     }
     refreshRows();
   }
@@ -439,7 +486,9 @@
       return { ...base, content: `送出 ${g.name} ×${count}`, gift: { name: g.name, count, unit: g.unit, value: g.unit * count } };
     }
     if (type === 'superchat') {
-      return { ...base, content: '加油，今天状态很好', gift: { name: '醒目留言', count: 1, unit: 30, value: 30 } };
+      const amounts = [30, 50, 100, 500, 1000];
+      const value = amounts[Math.floor(index / DEMO_TYPES.length) % amounts.length];
+      return { ...base, content: '加油，今天状态很好', gift: { name: '醒目留言', count: 1, unit: value, value } };
     }
     if (type === 'enter') return { ...base, content: '进入了直播间' };
     if (type === 'follow') return { ...base, content: '关注了主播' };
@@ -507,7 +556,7 @@
       const prevTtl = cfg.ttl;
       cfg = normalize(data.overlay, DEFAULTS);
       applyConfig();
-      if (cfg.ttl !== prevTtl) rescheduleRows(cfg.ttl);
+      if (cfg.ttl !== prevTtl) rescheduleRows();
     }
     if (data.platformAliases && typeof data.platformAliases === 'object') {
       previewAliases = {};

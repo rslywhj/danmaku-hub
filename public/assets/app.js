@@ -522,6 +522,10 @@
         t.innerHTML = `送出 <b>${esc(gift.name)}</b> ×${esc(gift.count)}`;
         main.appendChild(t);
       } else {
+        const tag = document.createElement('span');
+        tag.className = 'sc-tag';
+        tag.textContent = 'SC';
+        main.appendChild(tag);
         const u = document.createElement('span');
         u.className = 'msg-user';
         u.textContent = user.name || '匿名用户';

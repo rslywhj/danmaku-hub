@@ -396,14 +396,19 @@ svg { display: block; }
   background: linear-gradient(135deg, #fde68a, #fbbf24); padding: 2px 7px; border-radius: 6px; white-space: nowrap;
 }
 .msg-gift.type-superchat {
-  background: linear-gradient(90deg, rgba(244, 114, 182, 0.15), rgba(244, 114, 182, 0.03) 62%, transparent);
-  border-color: rgba(244, 114, 182, 0.24); border-left-color: #f472b6;
+  background: linear-gradient(90deg, rgba(244, 114, 182, 0.2), rgba(244, 114, 182, 0.05) 62%, transparent);
+  border-color: rgba(244, 114, 182, 0.36); border-left-color: #f472b6;
+  box-shadow: 0 0 0 1px rgba(244, 114, 182, 0.12), 0 0 18px -6px rgba(244, 114, 182, 0.6);
+}
+.sc-tag {
+  flex: 0 0 auto; font-size: 10px; font-weight: 800; line-height: 1.5; padding: 0 5px; border-radius: 99px;
+  color: #fff; background: linear-gradient(135deg, #f472b6, #be185d); letter-spacing: .04em;
 }
 .msg-gift.type-superchat .gift-ic { background: rgba(244, 114, 182, 0.15); border-color: rgba(244, 114, 182, 0.3); }
 .msg-gift.type-superchat .gift-ic svg { stroke: #f9a8d4; }
 .msg-gift.type-superchat .msg-user, .msg-gift.type-superchat .gift-text b { color: #f9a8d4; }
 .msg-gift.type-superchat .gift-text { color: #fce7f3; }
-.msg-gift.type-superchat .gift-val { background: linear-gradient(135deg, #fbcfe8, #f472b6); color: #500724; }
+.msg-gift.type-superchat .gift-val { background: linear-gradient(135deg, #fde68a, #f9a8d4); color: #500724; font-weight: 700; box-shadow: 0 0 10px -3px rgba(244, 114, 182, 0.6); }
 
 .msg-system {
   align-items: center; gap: 7px; padding: 3px 10px;
